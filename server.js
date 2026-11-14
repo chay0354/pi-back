@@ -6,6 +6,7 @@ const multer = require('multer');
 const { Pool } = require('pg');
 const { Resend } = require('resend');
 const { registerPropertyAlertRoutes, notifyNewPropertyEmail } = require('./propertyAlerts');
+const { registerSupportTidioRoutes, tidioPublicKey } = require('./supportTidio');
 const muxVideo = require('./muxVideo');
 const chatPush = require('./chatPush');
 const twilioVirtualNumbers = require('./twilioVirtualNumbers');
@@ -632,6 +633,7 @@ app.get('/health', (req, res) => {
     message: 'Server is running',
     authRoutes: true,
     agencyReplacementRoutes: true,
+    supportTidio: Boolean(tidioPublicKey()),
   });
 });
 
@@ -4503,7 +4505,68 @@ app.patch('/api/subscription/:id', async (req, res) => {
   }
 });
 
-// GET /api/brokers/search?q=...&exclude_email=... — brokers only (not suspended); text match on name / contact / office fields
+const SUBSCRIPTION_PHONE_COLUMNS = ['phone', 'mobile_phone', 'office_phone', 'virtual_phone'];
+
+function digitsOnlyPhone(value) {
+  return String(value || '').replace(/\D/g, '');
+}
+
+/** 0… and 972… so a local number matches an international one and the reverse. */
+function phoneSearchKeys(raw) {
+  const digits = digitsOnlyPhone(raw);
+  if (digits.length < 7) return [];
+  const keys = [digits];
+  if (digits.startsWith('972') && digits.length > 3) keys.push(`0${digits.slice(3)}`);
+  else if (digits.startsWith('0') && digits.length > 1) keys.push(`972${digits.slice(1)}`);
+  return keys;
+}
+
+function subscriptionRowMatchesPhone(row, rawQuery) {
+  const keys = phoneSearchKeys(rawQuery);
+  if (keys.length === 0 || !row) return false;
+  const stored = [];
+  for (const col of SUBSCRIPTION_PHONE_COLUMNS) {
+    const digits = digitsOnlyPhone(row[col]);
+    if (!digits) continue;
+    stored.push(digits);
+    if (digits.startsWith('972') && digits.length > 3) stored.push(`0${digits.slice(3)}`);
+    else if (digits.startsWith('0') && digits.length > 1) stored.push(`972${digits.slice(1)}`);
+  }
+  return keys.some((q) => stored.some((s) => s.includes(q) || (q.includes(s) && s.length >= 7)));
+}
+
+function quotedIlike(column, pattern) {
+  return `${column}.ilike."${String(pattern).replace(/"/g, '')}"`;
+}
+
+/** PostgREST clauses so 0546789998 matches 054-678-9998 and +972546789998. */
+function phoneIlikeClauses(rawQuery) {
+  const clauses = [];
+  const text = String(rawQuery || '')
+    .replace(/[%*,()"\\]/g, '')
+    .trim()
+    .slice(0, 80);
+  if (text.length >= 2) {
+    const like = `%${text}%`;
+    for (const col of SUBSCRIPTION_PHONE_COLUMNS) clauses.push(quotedIlike(col, like));
+  }
+  for (const key of phoneSearchKeys(rawQuery)) {
+    const loose = `%${key.split('').join('%')}%`;
+    for (const col of SUBSCRIPTION_PHONE_COLUMNS) clauses.push(quotedIlike(col, loose));
+  }
+  return clauses;
+}
+
+function phoneRegexpSql(paramRef) {
+  return SUBSCRIPTION_PHONE_COLUMNS
+    .map(
+      (col) =>
+        `regexp_replace(COALESCE(${col}, ''), '[^0-9]', '', 'g') LIKE ${paramRef}`,
+    )
+    .join(' OR ');
+}
+
+// GET /api/brokers/search?q=...&exclude_email=... — brokers only (not suspended); text match on name / contact / office / phone
 app.get('/api/brokers/search', async (req, res) => {
   try {
     const rawQ = req.query.q != null ? String(req.query.q).trim() : '';
@@ -4540,6 +4603,10 @@ app.get('/api/brokers/search', async (req, res) => {
     const pool = getBrokerSearchPgPool();
     if (pool) {
       try {
+        const phoneKeys = phoneSearchKeys(rawQ).map((key) => `%${key}%`);
+        const phoneSql = phoneKeys
+          .map((_, i) => phoneRegexpSql(`$${i + 2}`))
+          .join(' OR ');
         const r = await pool.query(
           `SELECT id, email, name, contact_person_name, broker_office_name, business_name, profile_picture_url
            FROM subscriptions
@@ -4550,9 +4617,14 @@ app.get('/api/brokers/search', async (req, res) => {
                OR COALESCE(contact_person_name, '') ILIKE $1
                OR COALESCE(broker_office_name, '') ILIKE $1
                OR COALESCE(business_name, '') ILIKE $1
+               OR COALESCE(phone, '') ILIKE $1
+               OR COALESCE(mobile_phone, '') ILIKE $1
+               OR COALESCE(office_phone, '') ILIKE $1
+               OR COALESCE(virtual_phone, '') ILIKE $1
+               ${phoneSql ? `OR ${phoneSql}` : ''}
              )
            LIMIT 35`,
-          [like],
+          [like, ...phoneKeys],
         );
         list = r.rows || [];
       } catch (pgErr) {
@@ -4562,7 +4634,13 @@ app.get('/api/brokers/search', async (req, res) => {
 
     if (list.length === 0) {
       const selectCols = 'id, email, name, contact_person_name, broker_office_name, business_name, profile_picture_url';
-      const orFilters = `name.ilike.${like},contact_person_name.ilike.${like},broker_office_name.ilike.${like},business_name.ilike.${like}`;
+      const orFilters = [
+        `name.ilike.${like}`,
+        `contact_person_name.ilike.${like}`,
+        `broker_office_name.ilike.${like}`,
+        `business_name.ilike.${like}`,
+        ...phoneIlikeClauses(rawQ),
+      ].join(',');
       const { data: rows, error } = await supabase
         .from('subscriptions')
         .select(selectCols)
@@ -4623,6 +4701,10 @@ app.get('/api/brokers/group-picker', async (req, res) => {
     if (pool) {
       try {
         if (useFilter) {
+          const phoneKeys = phoneSearchKeys(rawQ).map((key) => `%${key}%`);
+          const phoneSql = phoneKeys
+            .map((_, i) => phoneRegexpSql(`$${i + 2}`))
+            .join(' OR ');
           const r = await pool.query(
             `SELECT id, email, name, contact_person_name, broker_office_name, business_name, profile_picture_url
              FROM subscriptions
@@ -4633,10 +4715,15 @@ app.get('/api/brokers/group-picker', async (req, res) => {
                  OR COALESCE(contact_person_name, '') ILIKE $1
                  OR COALESCE(broker_office_name, '') ILIKE $1
                  OR COALESCE(business_name, '') ILIKE $1
+                 OR COALESCE(phone, '') ILIKE $1
+                 OR COALESCE(mobile_phone, '') ILIKE $1
+                 OR COALESCE(office_phone, '') ILIKE $1
+                 OR COALESCE(virtual_phone, '') ILIKE $1
+                 ${phoneSql ? `OR ${phoneSql}` : ''}
                )
              ORDER BY name NULLS LAST
              LIMIT ${limit}`,
-            [like],
+            [like, ...phoneKeys],
           );
           list = r.rows || [];
         } else {
@@ -4665,7 +4752,13 @@ app.get('/api/brokers/group-picker', async (req, res) => {
         .order('name', { ascending: true })
         .limit(limit);
       if (useFilter) {
-        const orFilters = `name.ilike.${like},contact_person_name.ilike.${like},broker_office_name.ilike.${like},business_name.ilike.${like}`;
+        const orFilters = [
+          `name.ilike.${like}`,
+          `contact_person_name.ilike.${like}`,
+          `broker_office_name.ilike.${like}`,
+          `business_name.ilike.${like}`,
+          ...phoneIlikeClauses(rawQ),
+        ].join(',');
         q = q.or(orFilters);
       }
       const { data: rows, error } = await q;
@@ -4712,13 +4805,40 @@ app.get('/api/users/group-picker', async (req, res) => {
       return 'לקוח';
     };
 
-    const { data: rows, error } = await supabase
-      .from('subscriptions')
-      .select(
-        'id, email, name, contact_person_name, subscription_type, business_name, broker_office_name, profile_picture_url, company_logo_url, status',
-      )
-      .order('name', { ascending: true })
-      .limit(limit);
+    const selectCols =
+      'id, email, name, contact_person_name, subscription_type, business_name, broker_office_name, profile_picture_url, company_logo_url, status, phone, mobile_phone, office_phone, virtual_phone';
+    let listQuery = supabase.from('subscriptions').select(selectCols);
+    if (rawQ.length >= 1) {
+      if (audience === 'broker_only') {
+        listQuery = listQuery.eq('subscription_type', 'broker');
+      } else if (audience === 'non_regular') {
+        listQuery = listQuery.in('subscription_type', [
+          'broker',
+          'company',
+          'professional',
+          'project_marketer',
+        ]);
+      } else if (audience === 'regular') {
+        listQuery = listQuery.in('subscription_type', ['user', 'private', 'regular', 'customer']);
+      }
+      const safe = String(rawQ)
+        .replace(/[%*,()"\\]/g, '')
+        .trim()
+        .slice(0, 80);
+      const like = `%${safe}%`;
+      const parts = [
+        quotedIlike('name', like),
+        quotedIlike('contact_person_name', like),
+        quotedIlike('business_name', like),
+        quotedIlike('broker_office_name', like),
+        quotedIlike('email', like),
+        ...phoneIlikeClauses(rawQ),
+      ];
+      listQuery = listQuery.or(parts.join(',')).limit(limit);
+    } else {
+      listQuery = listQuery.order('name', { ascending: true }).limit(limit);
+    }
+    const { data: rows, error } = await listQuery;
 
     if (error) {
       console.error('GET /api/users/group-picker:', error.message);
@@ -4755,7 +4875,8 @@ app.get('/api/users/group-picker', async (req, res) => {
           cp.includes(rawQ) ||
           bn.includes(rawQ) ||
           bo.includes(rawQ) ||
-          em.includes(rawQ)
+          em.includes(rawQ) ||
+          subscriptionRowMatchesPhone(r, rawQ)
         );
       });
     }
@@ -5490,6 +5611,61 @@ app.post('/api/chat/groups/remove-member', async (req, res) => {
     res.json({ success: true, removed: true, conversationDeleted: false });
   } catch (err) {
     console.error('POST /api/chat/groups/remove-member:', err);
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// POST /api/chat/groups/delete — owner only. Removes every member, including the deleter, then drops the group.
+app.post('/api/chat/groups/delete', async (req, res) => {
+  try {
+    const actorEmail = normEmail(req.body.user_email);
+    const convId = req.body.conversation_id != null ? String(req.body.conversation_id).trim() : '';
+    if (!actorEmail || !convId) {
+      return res.status(400).json({ success: false, error: 'user_email and conversation_id required' });
+    }
+
+    const { data: convRow } = await supabase.from('chat_conversations').select('id, type').eq('id', convId).maybeSingle();
+    if (!convRow || String(convRow.type || '').trim().toLowerCase() !== 'group') {
+      return res.status(400).json({ success: false, error: 'Not a group conversation' });
+    }
+
+    let convFull = await supabase
+      .from('chat_conversations')
+      .select('group_creator_email')
+      .eq('id', convId)
+      .maybeSingle();
+    if (convFull.error && isMissingGroupCreatorEmailColumnError(convFull.error)) {
+      convFull = { data: {} };
+    }
+    const creatorEmailStored =
+      convFull.data?.group_creator_email != null ? normEmail(convFull.data.group_creator_email) : '';
+
+    let pSel = await supabase
+      .from('chat_participants')
+      .select('user_id, group_role')
+      .eq('conversation_id', convId);
+    if (pSel.error && isMissingGroupRoleColumnError(pSel.error)) {
+      pSel = await supabase.from('chat_participants').select('user_id').eq('conversation_id', convId);
+    }
+    if (pSel.error) return res.status(500).json({ success: false, error: pSel.error.message });
+
+    const actorPart = (pSel.data || []).find((p) => normEmail(p.user_id) === actorEmail);
+    if (!actorPart) return res.status(403).json({ success: false, error: 'Not a participant' });
+    if (resolvedGroupRole(actorPart, creatorEmailStored) !== 'owner') {
+      return res.status(403).json({ success: false, error: 'רק יוצר הקבוצה יכול למחוק אותה' });
+    }
+
+    const { error: partsErr } = await supabase.from('chat_participants').delete().eq('conversation_id', convId);
+    if (partsErr) return res.status(500).json({ success: false, error: partsErr.message });
+
+    const { error: convErr } = await supabase.from('chat_conversations').delete().eq('id', convId);
+    if (convErr) {
+      console.error('POST /api/chat/groups/delete conversation:', convErr.message);
+    }
+
+    res.json({ success: true, conversationDeleted: true, removedSelf: true });
+  } catch (err) {
+    console.error('POST /api/chat/groups/delete:', err);
     res.status(500).json({ success: false, error: err.message });
   }
 });
@@ -7278,6 +7454,31 @@ app.get('/api/user/current', async (req, res) => {
 
 const EXPOSURE_MULTIPLIER = { low: 0.5, medium: 1, high: 1.5 };
 
+/** Active הקפצה: boost_expires_at is still in the future. */
+function boostExpiryMs(row) {
+  const raw = row?.boost_expires_at;
+  if (raw == null || raw === '') return 0;
+  const t = new Date(raw).getTime();
+  return Number.isFinite(t) ? t : 0;
+}
+
+/**
+ * הקפצה puts the listing at the head of the flow for its remaining window.
+ * Newest boost first. Everything else keeps the order it already had.
+ */
+function pinActiveBoostsFirst(rows, nowMs = Date.now()) {
+  if (!Array.isArray(rows) || rows.length < 2) return rows;
+  const boosted = [];
+  const rest = [];
+  for (const row of rows) {
+    if (boostExpiryMs(row) > nowMs) boosted.push(row);
+    else rest.push(row);
+  }
+  if (boosted.length === 0) return rows;
+  if (boosted.length > 1) boosted.sort((a, b) => boostExpiryMs(b) - boostExpiryMs(a));
+  return boosted.concat(rest);
+}
+
 // Threshold for considering an item "engaged with" via passive signals.
 const FEED_ENGAGEMENT_THRESHOLDS = {
   minViewCount: 8,    // listing view counts are tracked via /listings/:id/view
@@ -7851,6 +8052,11 @@ app.get('/api/listings', async (req, res) => {
       }
     }
 
+    // הקפצה wins over both created_at and the preference sort: an active boost is the head of the flow.
+    if (!isOwnerView && !favoritesOnly && adsRows && adsRows.length > 1) {
+      adsRows = pinActiveBoostsFirst(adsRows);
+    }
+
     // Optionally get liked ad ids for this user (view_count/like_count are on row; ensure they exist)
     let likedAdIds = new Set();
     let likedPostIds = new Set();
@@ -8246,6 +8452,7 @@ app.get('/api/stories/feed', async (req, res) => {
               ...(profileMedia || storyMedia),
           media_type: 'video',
           kind: 'profile',
+          created_at: profileMirrorRow.created_at || null,
         });
       }
         }
@@ -8265,6 +8472,7 @@ app.get('/api/stories/feed', async (req, res) => {
           media_type: storyMediaTypeFromUrl(storyMedia.media_url),
           kind: 'story',
           general_details: st.general_details || null,
+          created_at: st.created_at || null,
         });
       }
       if (slides.length === 0) continue;
@@ -11396,6 +11604,42 @@ app.post('/api/listings/:id/share', async (req, res) => {
   }
 });
 
+// POST /api/listings/:id/contact — a phone tap or a Pi Chat open on this ad/post.
+app.post('/api/listings/:id/contact', async (req, res) => {
+  try {
+    const id = req.params.id != null ? String(req.params.id).trim() : '';
+    if (!id) return res.status(400).json({ success: false, error: 'Missing listing id' });
+    const viewerId = req.body && req.body.user_id != null ? String(req.body.user_id).trim() : '';
+    const { data: row, error: selectError } = await supabase
+      .from('ads')
+      .select('contact_count, subscription_id, owner_id')
+      .eq('id', id)
+      .maybeSingle();
+    if (selectError) {
+      console.warn('Contact count select failed (column may be missing):', selectError.message);
+      return res.status(200).json({ success: true });
+    }
+    if (!row) return res.status(200).json({ success: true });
+    const ownerIds = [row.subscription_id, row.owner_id]
+      .filter(value => value != null && String(value).trim())
+      .map(value => String(value).trim());
+    const current = row.contact_count != null ? Number(row.contact_count) : 0;
+    if (viewerId && ownerIds.includes(viewerId)) {
+      return res.json({ success: true, contact_count: current, ignored: true });
+    }
+    const next = current + 1;
+    const { error } = await supabase.from('ads').update({ contact_count: next }).eq('id', id);
+    if (error) {
+      console.warn('Contact count update failed:', error.message);
+      return res.status(200).json({ success: true, contact_count: current });
+    }
+    return res.json({ success: true, contact_count: next });
+  } catch (e) {
+    console.error('Error recording contact:', e);
+    return res.status(200).json({ success: true });
+  }
+});
+
 function isPostListingRow(row) {
   if (!row) return false;
   const type = String(row.property_type || '').toLowerCase();
@@ -12760,15 +13004,15 @@ function listingOwnedBySubscriptionIds(ad, subscriptionIds) {
 // Returns current month's boost usage/remaining for the caller.
 app.get('/api/listings/boost-quota', async (req, res) => {
   try {
-    const subscriptionId = await resolveSubscriptionIdByEmail(req.query.user_email);
-    if (!subscriptionId) {
+    const subscriptionIds = await resolveSubscriptionIdsByEmail(req.query.user_email);
+    if (!subscriptionIds.length) {
       return res.status(400).json({ success: false, error: 'user_email invalid or not a subscription' });
     }
     const monthStart = currentMonthStartIso();
     const { count, error } = await supabase
       .from('listing_boosts')
       .select('id', { count: 'exact', head: true })
-      .eq('subscription_id', subscriptionId)
+      .in('subscription_id', subscriptionIds)
       .gte('created_at', monthStart);
     if (error) {
       if (error.code === '42P01' || (error.message || '').toLowerCase().includes('listing_boosts')) {
@@ -12800,16 +13044,37 @@ app.post('/api/listings/:id/boost', async (req, res) => {
   try {
     const adId = req.params.id;
     if (!adId) return res.status(400).json({ success: false, error: 'Listing id required' });
-    const subscriptionId = await resolveSubscriptionIdByEmail(req.body?.user_email);
-    if (!subscriptionId) {
+    const subscriptionIds = await resolveSubscriptionIdsByEmail(req.body?.user_email);
+    if (!subscriptionIds.length) {
       return res.status(400).json({ success: false, error: 'user_email invalid or not a subscription' });
     }
+
+    const { data: existingAd, error: adErr } = await supabase
+      .from('ads')
+      .select('id, subscription_id, owner_id, status, is_frozen')
+      .eq('id', adId)
+      .maybeSingle();
+    if (adErr) return res.status(500).json({ success: false, error: adErr.message });
+    if (!existingAd) return res.status(404).json({ success: false, error: 'המודעה לא נמצאה' });
+    if (!listingOwnedBySubscriptionIds(existingAd, subscriptionIds)) {
+      return res.status(403).json({ success: false, error: 'אין הרשאה להקפיץ מודעה זו' });
+    }
+    if (String(existingAd.status || '') !== 'published') {
+      return res.status(400).json({ success: false, error: 'אפשר להקפיץ רק מודעה שפורסמה' });
+    }
+    if (existingAd.is_frozen === true) {
+      return res.status(400).json({ success: false, error: 'אי אפשר להקפיץ מודעה מוקפאת' });
+    }
+    const ownerSubscriptionId =
+      subscriptionIds.find(id => id === String(existingAd.subscription_id || '').trim()) ||
+      subscriptionIds.find(id => id === String(existingAd.owner_id || '').trim()) ||
+      subscriptionIds[0];
 
     const monthStart = currentMonthStartIso();
     const { count, error: countErr } = await supabase
       .from('listing_boosts')
       .select('id', { count: 'exact', head: true })
-      .eq('subscription_id', subscriptionId)
+      .in('subscription_id', subscriptionIds)
       .gte('created_at', monthStart);
     if (countErr) {
       if (countErr.code === '42P01' || (countErr.message || '').toLowerCase().includes('listing_boosts')) {
@@ -12825,7 +13090,7 @@ app.post('/api/listings/:id/boost', async (req, res) => {
     if (used >= BOOST_MONTHLY_QUOTA) {
       return res.status(429).json({
         success: false,
-        error: `הגעת למכסת ההקפצות החודשית (${BOOST_MONTHLY_QUOTA}).`,
+        error: 'עברת את המכסה של ההקפצות החודש',
         code: 'QUOTA_EXCEEDED',
         quota: BOOST_MONTHLY_QUOTA,
         used,
@@ -12837,7 +13102,7 @@ app.post('/api/listings/:id/boost', async (req, res) => {
     const expiresAt = new Date(now.getTime() + BOOST_DURATION_HOURS * 60 * 60 * 1000);
 
     const { error: boostErr } = await supabase.from('listing_boosts').insert({
-      subscription_id: subscriptionId,
+      subscription_id: ownerSubscriptionId,
       ad_id: adId,
       expires_at: expiresAt.toISOString(),
     });
@@ -13229,6 +13494,7 @@ app.post('/api/mux/reprocess', async (req, res) => {
 
 require('./adminRoutes')(app, supabase);
 registerPropertyAlertRoutes(app, supabase);
+registerSupportTidioRoutes(app);
 
 module.exports = app;
 

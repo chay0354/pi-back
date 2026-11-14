@@ -2,6 +2,19 @@
  * Broker opt-in: an email when a property is published in a chosen category.
  * Columns: subscriptions.property_email_alerts, subscriptions.property_alert_categories.
  */
+const fs = require('fs');
+const path = require('path');
+
+const GOLD = '#FFC40A';
+const BG = '#14131B';
+const CARD = '#1E1D27';
+const MUTED = '#B9B6C8';
+const LOGO_PATH = path.join(__dirname, 'email-assets', 'pi-logo.png');
+
+/** Gmail dark mode lightens plain background colors; a same-color gradient keeps them dark. */
+function darkBg(color) {
+  return `background-color:${color};background-image:linear-gradient(${color},${color});`;
+}
 const CATEGORIES = [
   {id: 10, label: 'דירות'},
   {id: 1, label: 'חדש מקבלן'},
@@ -82,6 +95,31 @@ function propertyImage(ad) {
   return first || '';
 }
 
+/** Supabase serves a wide crop so tall phone photos don't stretch the email. */
+function emailImage(url) {
+  if (!url || !url.includes('/storage/v1/object/public/')) return url;
+  return `${url.replace('/storage/v1/object/public/', '/storage/v1/render/image/public/')}?width=992&height=620&resize=cover`;
+}
+
+function logoAttachments() {
+  if (!fs.existsSync(LOGO_PATH)) return [];
+  return [
+    {
+      filename: 'pi-logo.png',
+      content: fs.readFileSync(LOGO_PATH),
+      contentId: 'pilogo',
+    },
+  ];
+}
+
+/**
+ * Gmail apps in dark mode recolor text. Inside these wrappers, Gmail's blend
+ * modes undo that, so light text on the dark card keeps its own color.
+ */
+function keepColor(inner) {
+  return `<div class="gm-s"><div class="gm-d">${inner}</div></div>`;
+}
+
 function buildEmailHtml(ad) {
   const title = propertyTitle(ad);
   const category = categoryLabel(ad.category) || 'נדל״ן';
@@ -90,13 +128,7 @@ function buildEmailHtml(ad) {
   const purpose = purposeLabel(ad.purpose);
   const rooms = Number(ad.rooms);
   const area = Number(ad.area);
-  const facts = [
-    purpose,
-    Number.isFinite(rooms) && rooms > 0 ? `${rooms} חדרים` : '',
-    Number.isFinite(area) && area > 0 ? `${area} מ״ר` : '',
-    price,
-  ].filter(Boolean);
-  const image = propertyImage(ad);
+  const image = emailImage(propertyImage(ad));
   const link = `https://pi-back.vercel.app/p/${encodeURIComponent(String(ad.id || ''))}`;
   const description = String(ad.description || '').trim();
   const blurb =
@@ -104,81 +136,126 @@ function buildEmailHtml(ad) {
       ? description.slice(0, 160)
       : '';
 
-  const factCells = facts
+  const factItems = [
+    purpose ? {label: 'מטרה', value: purpose} : null,
+    Number.isFinite(rooms) && rooms > 0 ? {label: 'חדרים', value: String(rooms)} : null,
+    Number.isFinite(area) && area > 0 ? {label: 'שטח', value: `${area} מ״ר`} : null,
+  ].filter(Boolean);
+  const factCells = factItems
     .map(
-      fact =>
-        `<td style="padding:0 0 8px 8px;"><span style="display:inline-block;padding:7px 12px;border-radius:999px;border:1px solid rgba(244,173,57,0.35);background:#2a2838;color:#f7f3e6;font-size:13px;font-family:Arial,Helvetica,sans-serif;">${escapeHtml(fact)}</span></td>`,
+      (fact, index) =>
+        `<td width="${Math.floor(100 / factItems.length)}%" style="padding:16px 8px;text-align:center;${
+          index > 0 ? 'border-right:1px solid #3A3848;' : ''
+        }">${keepColor(
+          `<div style="color:${MUTED};font-size:12px;letter-spacing:0.5px;">${escapeHtml(fact.label)}</div><div style="margin-top:6px;color:#FFFFFF;font-size:17px;font-weight:bold;">${escapeHtml(fact.value)}</div>`,
+        )}</td>`,
     )
     .join('');
+  const logo = fs.existsSync(LOGO_PATH);
+  const ticketLabel = price ? 'המחיר' : 'קטגוריה';
+  const ticketValue = price || category;
 
-  return `<!doctype html>
+  return `<!DOCTYPE html>
 <html lang="he" dir="rtl">
-  <body style="margin:0;padding:0;background:#0c0b12;">
-    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#0c0b12;padding:28px 12px;">
-      <tr>
-        <td align="center">
-          <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:560px;background:#1e1d27;border:1px solid #5c5874;border-radius:28px;overflow:hidden;">
-            <tr>
-              <td style="height:6px;background:#f4ad39;font-size:0;line-height:0;">&nbsp;</td>
-            </tr>
-            <tr>
-              <td style="padding:26px 28px 8px;font-family:Arial,Helvetica,sans-serif;text-align:right;direction:rtl;">
-                <div style="color:#f4ad39;font-weight:800;letter-spacing:0.16em;font-size:13px;">PI 2701</div>
-                <div style="margin-top:16px;color:#8c85b3;font-size:13px;">עדכון נכס חדש</div>
-                <h1 style="margin:6px 0 0;color:#ffffff;font-size:30px;line-height:1.2;font-weight:700;">${escapeHtml(title)}</h1>
-              </td>
-            </tr>
-            <tr>
-              <td style="padding:16px 28px 0;text-align:right;direction:rtl;">
-                <table role="presentation" cellspacing="0" cellpadding="0" style="border:1.5px dashed #f4ad39;border-radius:16px;">
-                  <tr>
-                    <td style="padding:10px 16px;font-family:Arial,Helvetica,sans-serif;text-align:center;">
-                      <div style="color:#8c85b3;font-size:11px;letter-spacing:0.08em;">קטגוריה</div>
-                      <div style="margin-top:2px;color:#f4ad39;font-size:18px;font-weight:700;">${escapeHtml(category)}</div>
-                    </td>
-                  </tr>
-                </table>
-              </td>
-            </tr>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<meta name="supported-color-schemes" content="dark">
+<title>נכס חדש ב${escapeHtml(category)}</title>
+<style>
+  u + .body .gm-s { background:#000000; mix-blend-mode:screen; }
+  u + .body .gm-d { background:#000000; mix-blend-mode:difference; }
+</style>
+</head>
+<body class="body" bgcolor="${BG}" style="margin:0;padding:0;${darkBg(BG)}">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="${BG}" style="${darkBg(BG)}">
+  <tr>
+    <td align="center" bgcolor="${BG}" style="padding:28px 12px;${darkBg(BG)}">
+      <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" dir="rtl" bgcolor="${CARD}" style="max-width:560px;${darkBg(CARD)}border-radius:24px;overflow:hidden;border:1px solid #2E2C3B;font-family:Arial,Helvetica,sans-serif;text-align:right;">
+        <tr>
+          <td align="center" bgcolor="#000000" style="${darkBg('#000000')}padding:26px 24px 22px;">
             ${
-              image
-                ? `<tr><td style="padding:18px 28px 0;"><img src="${escapeHtml(image)}" alt="" width="504" style="display:block;width:100%;max-width:504px;height:220px;object-fit:cover;border-radius:16px;background:#2b2a39;" /></td></tr>`
-                : ''
+              logo
+                ? `<img src="cid:pilogo" width="132" alt="Pi 2701" style="display:block;width:132px;max-width:100%;height:auto;border:0;margin:0 auto;">`
+                : keepColor(`<div style="color:${GOLD};font-size:28px;font-weight:bold;letter-spacing:2px;">PI 2701</div>`)
             }
-            <tr>
-              <td style="padding:16px 28px 18px;font-family:Arial,Helvetica,sans-serif;text-align:right;direction:rtl;">
-                ${address ? `<p style="margin:0;color:#f7f3e6;font-size:16px;line-height:1.4;">${escapeHtml(address)}</p>` : ''}
-                ${blurb ? `<p style="margin:8px 0 0;color:#c8c2dc;font-size:14px;line-height:1.55;">${escapeHtml(blurb)}</p>` : ''}
-              </td>
-            </tr>
-            <tr>
-              <td style="padding:0;background:#1e1d27;">
-                <table role="presentation" width="100%" cellspacing="0" cellpadding="0">
-                  <tr>
-                    <td width="18" height="28" style="background:#0c0b12;border-radius:0 18px 18px 0;font-size:0;line-height:0;">&nbsp;</td>
-                    <td style="border-top:2px dashed #f4ad39;font-size:0;line-height:0;">&nbsp;</td>
-                    <td width="18" height="28" style="background:#0c0b12;border-radius:18px 0 0 18px;font-size:0;line-height:0;">&nbsp;</td>
-                  </tr>
-                </table>
-              </td>
-            </tr>
-            <tr>
-              <td style="padding:8px 28px 28px;font-family:Arial,Helvetica,sans-serif;text-align:right;direction:rtl;background:#241f33;">
-                ${
-                  price
-                    ? `<div style="color:#8c85b3;font-size:12px;">מחיר</div><div style="margin:4px 0 14px;color:#f4ad39;font-size:34px;font-weight:800;line-height:1;">${escapeHtml(price)}</div>`
-                    : ''
-                }
-                ${factCells ? `<table role="presentation" cellspacing="0" cellpadding="0" style="margin:0 0 16px;"><tr>${factCells}</tr></table>` : ''}
-                <a href="${escapeHtml(link)}" style="display:block;padding:16px 22px;border-radius:999px;background:#f4ad39;color:#1e1d27;font-size:17px;font-weight:700;text-decoration:none;text-align:center;">צפו בנכס</a>
-                <p style="margin:16px 0 0;color:#8c85b3;font-size:12px;line-height:1.5;">המייל נשלח כי בחרתם לקבל עדכון על נכסים חדשים בקטגוריית ${escapeHtml(category)}. אפשר לכבות את זה בתפריט, בעדכון נכסים חדשים שעולים.</p>
-              </td>
-            </tr>
-          </table>
-        </td>
-      </tr>
-    </table>
-  </body>
+          </td>
+        </tr>
+        <tr><td bgcolor="${GOLD}" style="height:4px;line-height:4px;font-size:0;${darkBg(GOLD)}">&nbsp;</td></tr>
+        <tr>
+          <td align="center" style="padding:30px 32px 0;">
+            <table role="presentation" cellpadding="0" cellspacing="0" border="0">
+              <tr>
+                <td style="border:1px solid ${GOLD};border-radius:999px;padding:7px 16px;">
+                  ${keepColor(`<div style="color:${GOLD};font-size:13px;font-weight:bold;letter-spacing:1px;">✦ נכס חדש עלה עכשיו</div>`)}
+                </td>
+              </tr>
+            </table>
+          </td>
+        </tr>
+        <tr>
+          <td style="padding:16px 32px 4px;text-align:center;">
+            ${keepColor(`<h1 style="margin:0;color:#FFFFFF;font-size:30px;line-height:38px;font-weight:bold;">${escapeHtml(title)}</h1>
+            <div style="margin-top:6px;color:${GOLD};font-size:17px;line-height:24px;font-weight:bold;">בקטגוריית ${escapeHtml(category)}</div>
+            <p style="margin:12px 0 0;color:${MUTED};font-size:15px;line-height:24px;">עלה נכס חדש בקטגוריה שבחרתם. כל הפרטים כאן, והמודעה המלאה נפתחת בלחיצה.</p>`)}
+          </td>
+        </tr>
+        ${
+          image
+            ? `<tr><td align="center" style="padding:24px 32px 0;"><img src="${escapeHtml(image)}" width="496" alt="${escapeHtml(title)}" style="display:block;width:100%;max-width:496px;height:auto;border:0;border-radius:18px;"></td></tr>`
+            : ''
+        }
+        <tr>
+          <td align="center" style="padding:24px 32px 0;">
+            <table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" style="max-width:400px;">
+              <tr>
+                <td align="center" bgcolor="#2A2618" style="border:2px dashed ${GOLD};border-radius:18px;${darkBg('#2A2618')}padding:18px 16px 20px;">
+                  ${keepColor(`<div style="color:#E9D9A6;font-size:13px;letter-spacing:1px;">${escapeHtml(ticketLabel)}</div>
+                  <div dir="ltr" style="margin-top:6px;color:${GOLD};font-size:36px;line-height:42px;font-weight:bold;">${escapeHtml(ticketValue)}</div>`)}
+                </td>
+              </tr>
+            </table>
+          </td>
+        </tr>
+        ${
+          factCells
+            ? `<tr><td style="padding:16px 32px 0;"><table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="#262433" style="${darkBg('#262433')}border-radius:16px;border:1px solid #3A3848;"><tr>${factCells}</tr></table></td></tr>`
+            : ''
+        }
+        ${
+          address || blurb
+            ? `<tr><td style="padding:20px 32px 0;text-align:center;">${keepColor(`${
+                address
+                  ? `<div style="color:#FFFFFF;font-size:16px;line-height:24px;font-weight:bold;">📍 ${escapeHtml(address)}</div>`
+                  : ''
+              }${blurb ? `<div style="margin-top:6px;color:${MUTED};font-size:14px;line-height:22px;">${escapeHtml(blurb)}</div>` : ''}`)}</td></tr>`
+            : ''
+        }
+        <tr>
+          <td align="center" style="padding:26px 32px 6px;">
+            <table role="presentation" cellpadding="0" cellspacing="0" border="0">
+              <tr>
+                <td align="center" bgcolor="${GOLD}" style="border-radius:28px;${darkBg(GOLD)}">
+                  <a href="${escapeHtml(link)}" style="display:inline-block;padding:16px 60px;color:#1E1D27;font-size:17px;font-weight:bold;text-decoration:none;font-family:Arial,Helvetica,sans-serif;">צפו בנכס ←</a>
+                </td>
+              </tr>
+            </table>
+          </td>
+        </tr>
+        <tr>
+          <td style="padding:28px 32px 32px;text-align:center;">
+            <div style="height:1px;line-height:1px;font-size:0;background:#34323F;margin-bottom:20px;">&nbsp;</div>
+            ${keepColor(`<div style="color:#FFFFFF;font-size:15px;font-weight:bold;">בהצלחה!</div>
+            <div style="color:${MUTED};font-size:14px;margin-top:4px;">צוות Pi 2701</div>
+            <div style="color:#9A97AB;font-size:12px;line-height:18px;margin-top:14px;">המייל נשלח כי בחרתם לקבל עדכון על נכסים חדשים בקטגוריית ${escapeHtml(category)}. אפשר לכבות את זה בתפריט, בעדכון נכסים חדשים שעולים.</div>`)}
+          </td>
+        </tr>
+      </table>
+    </td>
+  </tr>
+</table>
+</body>
 </html>`;
 }
 
@@ -234,7 +311,13 @@ async function sendPropertyAlertSample(resend, to, ad) {
     error.status = 503;
     throw error;
   }
-  const result = await resend.emails.send({from, to, subject, html});
+  const result = await resend.emails.send({
+    from: `Pi 2701 <${from}>`,
+    to,
+    subject,
+    html,
+    attachments: logoAttachments(),
+  });
   if (result && result.error) {
     const error = new Error(result.error.message || 'שליחת המייל נכשלה');
     error.status = 502;
@@ -282,7 +365,13 @@ async function notifyNewPropertyEmail(supabase, resend, ad) {
       return;
     }
     try {
-      await resend.emails.send({from, to, subject, html});
+      await resend.emails.send({
+        from: `Pi 2701 <${from}>`,
+        to,
+        subject,
+        html,
+        attachments: logoAttachments(),
+      });
     } catch (error) {
       console.error('[property-alerts] send failed', to, error.message || error);
     }
@@ -366,4 +455,5 @@ module.exports = {
   registerPropertyAlertRoutes,
   notifyNewPropertyEmail,
   sendPropertyAlertSample,
+  buildEmailHtml,
 };

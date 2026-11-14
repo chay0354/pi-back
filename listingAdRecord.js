@@ -1,5 +1,7 @@
 'use strict';
 
+const { normalizeVirtualTourUrl } = require('./virtualTour');
+
 /**
  * Maps POST/PUT /api/listings JSON body to a row for `ads` (same fields as historical POST).
  */
@@ -53,6 +55,7 @@ async function buildAdRecordFromListingBody(body, supabase) {
     saleAtPresale,
     sharedSpacesCompany,
     generalDetails,
+    virtualTourUrl,
     bnbHostType,
     bnbBusinessLogoUrl,
     hashtags,
@@ -237,6 +240,11 @@ async function buildAdRecordFromListingBody(body, supabase) {
       if (normalizedHashtags.length) {
         base.hashtags = normalizedHashtags;
       }
+      const tourUrl = normalizeVirtualTourUrl(
+        virtualTourUrl !== undefined ? virtualTourUrl : base.virtual_tour_url,
+      );
+      if (tourUrl) base.virtual_tour_url = tourUrl;
+      else delete base.virtual_tour_url;
       return Object.keys(base).length ? base : null;
     })(),
     project_offers: projectOffers && typeof projectOffers === 'object' ? projectOffers : null,
