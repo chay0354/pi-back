@@ -6,12 +6,13 @@ const crypto = require('crypto');
 const {Resend} = require('resend');
 const {sendPropertyAlertSample} = require('./propertyAlerts');
 
-const B2B = new Set(['broker', 'company', 'professional', 'project_marketer']);
+const B2B = new Set(['broker', 'company', 'business', 'professional', 'project_marketer']);
 
 const TYPE_LABELS = {
   user: 'משתמש',
   broker: 'תיווך',
   company: 'חברה',
+  business: 'עסק',
   professional: 'בעל מקצוע',
   project_marketer: 'משווק פרויקטים',
 };

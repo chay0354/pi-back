@@ -42,6 +42,7 @@ const GEMINI_SEARCH_MODELS_TO_TRY = [
 const B2B_SUBSCRIPTION_TYPES = new Set([
   'broker',
   'company',
+  'business',
   'professional',
   'project_marketer',
 ]);
@@ -209,10 +210,10 @@ function isB2BSubscriptionType(type) {
   return B2B_SUBSCRIPTION_TYPES.has(String(type || '').trim().toLowerCase());
 }
 
-/** Developer-company accounts: business_name is the display name and the logo is the avatar. */
+/** Developer-company / business accounts: business_name is the display name and the logo is the avatar. */
 function isCompanyLikeSubscriptionType(type) {
   const t = String(type || '').trim().toLowerCase();
-  return t === 'company' || t === 'project_marketer';
+  return t === 'company' || t === 'business' || t === 'project_marketer';
 }
 
 /** Broker + משווק פרויקטים — same listing/profile display rules as brokers. */
@@ -1465,7 +1466,11 @@ app.post('/api/subscription/submit', subscriptionSubmitParser, async (req, res) 
     } = req.body;
 
     // Validate required fields based on subscription type
-    if (subscriptionType === 'project_marketer' || subscriptionType === 'company') {
+    if (
+      subscriptionType === 'project_marketer' ||
+      subscriptionType === 'company' ||
+      subscriptionType === 'business'
+    ) {
       if (!businessName || !contactPersonName || !email || !officePhone) {
         return res.status(400).json({ 
           success: false, 
@@ -1690,7 +1695,7 @@ app.post('/api/subscription/submit', subscriptionSubmitParser, async (req, res) 
         MARKETER_SEAT_LIMIT_BY_PLAN[normalizedPlan];
     }
 
-    if (subscriptionType === 'company') {
+    if (subscriptionType === 'company' || subscriptionType === 'business') {
       const plan = String(companyPlan || '').trim();
       if (
         Object.prototype.hasOwnProperty.call(COMPANY_LISTING_LIMIT_BY_PLAN, plan)
@@ -4800,6 +4805,7 @@ app.get('/api/users/group-picker', async (req, res) => {
       const t = st != null ? String(st).trim().toLowerCase() : '';
       if (t === 'broker') return 'מתווך';
       if (t === 'company') return 'חברה';
+      if (t === 'business') return 'עסק';
       if (t === 'project_marketer') return 'משווק פרויקטים';
       if (t === 'professional') return 'בעל מקצוע';
       return 'לקוח';
@@ -4815,6 +4821,7 @@ app.get('/api/users/group-picker', async (req, res) => {
         listQuery = listQuery.in('subscription_type', [
           'broker',
           'company',
+          'business',
           'professional',
           'project_marketer',
         ]);
@@ -6356,6 +6363,7 @@ const followTypeLabel = type => {
     .toLowerCase();
   if (t === 'broker') return 'תיווך';
   if (t === 'company') return 'חברה';
+  if (t === 'business') return 'עסק';
   if (t === 'project_marketer') return 'משווק פרויקטים';
   if (t === 'professional') return 'מקצועי';
   return 'משתמש';
@@ -7883,7 +7891,7 @@ app.get('/api/listings', async (req, res) => {
       }
     }
 
-    const allowedSubscriptionTypes = ['user', 'broker', 'company', 'professional', 'project_marketer'];
+    const allowedSubscriptionTypes = ['user', 'broker', 'company', 'business', 'professional', 'project_marketer'];
     const subscriptionTypes = subscriptionTypeParam
       ? subscriptionTypeParam.split(',').map(s => s.trim()).filter(s => allowedSubscriptionTypes.includes(s))
       : [];
@@ -7926,11 +7934,11 @@ app.get('/api/listings', async (req, res) => {
         }
       } else if (category === BNB_CATEGORY) {
         if (subscriptionTypes.length === 0) {
-          effectiveSubscriptionTypes = ['user', 'company'];
+          effectiveSubscriptionTypes = ['user', 'company', 'business'];
           keepFeedPostsFromAnyPublisher = true;
         } else {
           const allowed = subscriptionTypes.filter(
-            (t) => t === 'user' || t === 'company',
+            (t) => t === 'user' || t === 'company' || t === 'business',
           );
           effectiveSubscriptionTypes =
             allowed.length > 0 ? allowed : ['user', 'company'];
@@ -8713,7 +8721,7 @@ app.get('/api/companies/directory', async (req, res) => {
     const { data: companies, error } = await supabase
       .from('subscriptions')
       .select('id, business_name, name, company_logo_url, business_address, status')
-      .eq('subscription_type', 'company')
+      .in('subscription_type', ['company', 'business'])
       .in('status', ['verified', 'active'])
       .order('business_name', { ascending: true });
 
@@ -9127,6 +9135,7 @@ function isOpenChatGroupCreatorType(st) {
     isRegularSubscriptionTypeForGroup(t) ||
     t === 'professional' ||
     t === 'company' ||
+    t === 'business' ||
     t === 'project_marketer'
   );
 }
@@ -12314,7 +12323,8 @@ async function getCompanyListingQuotaError(adRecord) {
     .eq('id', subscriptionId)
     .maybeSingle();
   if (subErr || !sub) return null;
-  if (String(sub.subscription_type || '') !== 'company') return null;
+  const subType = String(sub.subscription_type || '');
+  if (subType !== 'company' && subType !== 'business') return null;
 
   const plan = String(sub.company_plan || '').trim();
   if (!Object.prototype.hasOwnProperty.call(COMPANY_LISTING_LIMIT_BY_PLAN, plan)) {
