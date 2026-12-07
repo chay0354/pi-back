@@ -1,6 +1,8 @@
 /**
- * Broker opt-in: an email when a property is published in a chosen category.
- * Columns: subscriptions.property_email_alerts, subscriptions.property_alert_categories.
+ * Broker opt-in: "עדכון נכסים חדשים" — a Pi chat message (no email) whenever a newly
+ * published property matches the broker's criteria.
+ * Columns: subscriptions.property_email_alerts (on/off), property_alert_categories,
+ * property_alert_criteria (purpose, cities, rooms / price / area ranges).
  */
 const fs = require('fs');
 const path = require('path');
@@ -47,7 +49,110 @@ function escapeHtml(value) {
 
 function isMissingColumn(error) {
   const msg = String((error && error.message) || error || '');
-  return /property_email_alerts|property_alert_categories|PGRST204|schema cache/i.test(msg);
+  return /property_email_alerts|property_alert_categories|property_alert_criteria|PGRST204|schema cache/i.test(msg);
+}
+
+function isMissingCriteriaColumn(error) {
+  return /property_alert_criteria/i.test(String((error && error.message) || error || ''));
+}
+
+/* ---------- criteria ---------- */
+
+const MAX_CITIES = 12;
+
+function numOrNull(value) {
+  if (value == null || value === '') return null;
+  const n = Number(String(value).replace(/[^\d.]/g, ''));
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+function orderedRange(min, max) {
+  const a = numOrNull(min);
+  const b = numOrNull(max);
+  if (a != null && b != null && a > b) return [b, a];
+  return [a, b];
+}
+
+function normalizeCriteria(value) {
+  const raw = value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+  const purpose = raw.purpose === 'sale' || raw.purpose === 'rent' ? raw.purpose : null;
+  const cities = [];
+  (Array.isArray(raw.cities) ? raw.cities : []).forEach(item => {
+    const city = String(item || '').trim().slice(0, 40);
+    if (city && !cities.some(c => c.toLowerCase() === city.toLowerCase()) && cities.length < MAX_CITIES) {
+      cities.push(city);
+    }
+  });
+  const [roomsMin, roomsMax] = orderedRange(raw.roomsMin, raw.roomsMax);
+  const [priceMin, priceMax] = orderedRange(raw.priceMin, raw.priceMax);
+  const [areaMin, areaMax] = orderedRange(raw.areaMin, raw.areaMax);
+  return {purpose, cities, roomsMin, roomsMax, priceMin, priceMax, areaMin, areaMax};
+}
+
+function adLocationBlob(ad) {
+  let details = '';
+  try {
+    details = ad.general_details ? JSON.stringify(ad.general_details) : '';
+  } catch {
+    details = '';
+  }
+  return [ad.address, ad.land_address, ad.project_name, details]
+    .map(v => String(v || ''))
+    .join(' ')
+    .toLowerCase();
+}
+
+function inRange(value, min, max) {
+  if (min == null && max == null) return true;
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return false;
+  if (min != null && n < min) return false;
+  if (max != null && n > max) return false;
+  return true;
+}
+
+function adPrice(ad) {
+  for (const v of [ad.price, ad.price_per_night, ad.budget]) {
+    const n = Number(v);
+    if (Number.isFinite(n) && n > 0) return n;
+  }
+  return null;
+}
+
+/** Empty categories = every category. */
+function adMatchesAlert(ad, categories, criteria) {
+  if (!ad || isFeedPost(ad)) return false;
+  const categoryId = Number(ad.category);
+  if (!ALLOWED.has(categoryId)) return false;
+  if (categories.length > 0 && !categories.includes(categoryId)) return false;
+  const c = criteria || normalizeCriteria(null);
+  if (c.purpose && String(ad.purpose || '').toLowerCase() !== c.purpose) return false;
+  if (!inRange(ad.rooms, c.roomsMin, c.roomsMax)) return false;
+  if (!inRange(adPrice(ad), c.priceMin, c.priceMax)) return false;
+  if (!inRange(ad.area, c.areaMin, c.areaMax)) return false;
+  if (c.cities.length > 0) {
+    const blob = adLocationBlob(ad);
+    if (!c.cities.some(city => blob.includes(city.toLowerCase()))) return false;
+  }
+  return true;
+}
+
+/** Short Hebrew line for the chat bubble above the shared listing card. */
+function buildChatBody(ad) {
+  const category = categoryLabel(ad.category);
+  const purpose = purposeLabel(ad.purpose);
+  const rooms = Number(ad.rooms);
+  const area = Number(ad.area);
+  const price = formatPrice(adPrice(ad));
+  const address = String(ad.address || ad.land_address || '').trim();
+  const facts = [
+    [category, purpose].filter(Boolean).join(' '),
+    Number.isFinite(rooms) && rooms > 0 ? `${rooms} חדרים` : '',
+    Number.isFinite(area) && area > 0 ? `${area} מ״ר` : '',
+    price,
+    address,
+  ].filter(Boolean);
+  return `נכס חדש שמתאים לקריטריונים שלך עלה עכשיו${facts.length ? `\n${facts.join(' · ')}` : ''}`;
 }
 
 function normalizeCategories(value) {
@@ -262,13 +367,23 @@ function buildEmailHtml(ad) {
 async function loadSubscribers(supabase) {
   const pageSize = 1000;
   const rows = [];
+  let columns = 'id, email, property_alert_categories, property_alert_criteria';
   for (let from = 0; ; from += pageSize) {
-    const {data, error} = await supabase
+    let {data, error} = await supabase
       .from('subscriptions')
-      .select('id, email, property_alert_categories')
+      .select(columns)
       .eq('property_email_alerts', true)
       .eq('subscription_type', 'broker')
       .range(from, from + pageSize - 1);
+    if (error && isMissingCriteriaColumn(error)) {
+      columns = 'id, email, property_alert_categories';
+      ({data, error} = await supabase
+        .from('subscriptions')
+        .select(columns)
+        .eq('property_email_alerts', true)
+        .eq('subscription_type', 'broker')
+        .range(from, from + pageSize - 1));
+    }
     if (error) throw error;
     rows.push(...(data || []));
     if (!data || data.length < pageSize) break;
@@ -326,17 +441,21 @@ async function sendPropertyAlertSample(resend, to, ad) {
   return {id: (result && (result.id || (result.data && result.data.id))) || null};
 }
 
-async function notifyNewPropertyEmail(supabase, resend, ad) {
+/**
+ * After a property is published: send each broker whose alert criteria match a Pi chat
+ * message from "עדכון נכסים חדשים" with the listing attached. Chat only, never email.
+ * sendChat({receiverEmail, body, listingId}) is supplied by server.js (chat helpers live there).
+ */
+async function notifyNewPropertyChat(supabase, ad, sendChat) {
   if (!ad || !ad.id || isFeedPost(ad) || ad.status !== 'published' || ad.is_frozen === true) return;
-  const categoryId = Number(ad.category);
-  if (!ALLOWED.has(categoryId)) return;
+  if (!ALLOWED.has(Number(ad.category))) return;
 
   let subscribers;
   try {
     subscribers = await loadSubscribers(supabase);
   } catch (error) {
     if (isMissingColumn(error)) {
-      console.error('[property-alerts] columns missing; run migration-property-email-alerts.sql');
+      console.error('[property-alerts] columns missing; run migration-property-alert-criteria.sql');
       return;
     }
     throw error;
@@ -347,35 +466,59 @@ async function notifyNewPropertyEmail(supabase, resend, ad) {
   const targets = subscribers.filter(row => {
     const email = String(row.email || '').trim().toLowerCase();
     if (!email || email === creator || seen.has(email)) return false;
-    const chosen = normalizeCategories(row.property_alert_categories);
-    if (!chosen.includes(categoryId)) return false;
+    const categories = normalizeCategories(row.property_alert_categories);
+    if (!adMatchesAlert(ad, categories, normalizeCriteria(row.property_alert_criteria))) return false;
     seen.add(email);
     return true;
   });
   if (targets.length === 0) return;
 
-  const subject = `נכס חדש ב${categoryLabel(categoryId)} · Pi 2701`;
-  const html = buildEmailHtml(ad);
-  const from = process.env.EMAIL_FROM || 'onboarding@resend.dev';
-
-  await mapPool(targets, 6, async row => {
-    const to = String(row.email).trim();
-    if (!resend) {
-      console.log(`[property-alerts] would email ${to}: ${subject}`);
-      return;
-    }
+  const body = buildChatBody(ad);
+  await mapPool(targets, 4, async row => {
+    const receiverEmail = String(row.email).trim().toLowerCase();
     try {
-      await resend.emails.send({
-        from: `Pi 2701 <${from}>`,
-        to,
-        subject,
-        html,
-        attachments: logoAttachments(),
-      });
+      await sendChat({receiverEmail, body, listingId: ad.id});
     } catch (error) {
-      console.error('[property-alerts] send failed', to, error.message || error);
+      console.error('[property-alerts] chat send failed', receiverEmail, error.message || error);
     }
   });
+}
+
+/** Published ads (newest first) matching a broker's saved alert — the list under the criteria form. */
+async function findMatchingAdIds(supabase, subscriptionId, {limit = 120} = {}) {
+  let {data: row, error} = await supabase
+    .from('subscriptions')
+    .select('id, subscription_type, property_alert_categories, property_alert_criteria')
+    .eq('id', subscriptionId)
+    .maybeSingle();
+  if (error && isMissingCriteriaColumn(error)) {
+    ({data: row, error} = await supabase
+      .from('subscriptions')
+      .select('id, subscription_type, property_alert_categories')
+      .eq('id', subscriptionId)
+      .maybeSingle());
+  }
+  if (error || !row || row.subscription_type !== 'broker') return [];
+  const categories = normalizeCategories(row.property_alert_categories);
+  const criteria = normalizeCriteria(row.property_alert_criteria);
+
+  let query = supabase
+    .from('ads')
+    .select(
+      'id, category, purpose, rooms, area, price, price_per_night, budget, address, land_address, project_name, general_details, feed_post, description, property_type, is_frozen, is_archived, subscription_id',
+    )
+    .eq('status', 'published')
+    .order('created_at', {ascending: false})
+    .limit(1500);
+  if (categories.length > 0) query = query.in('category', categories);
+  const {data: ads, error: adsError} = await query;
+  if (adsError) throw adsError;
+  return (ads || [])
+    .filter(ad => ad.is_frozen !== true && ad.is_archived !== true)
+    .filter(ad => String(ad.subscription_id || '') !== String(subscriptionId))
+    .filter(ad => adMatchesAlert(ad, categories, criteria))
+    .slice(0, limit)
+    .map(ad => ad.id);
 }
 
 function registerPropertyAlertRoutes(app, supabase) {
@@ -384,17 +527,25 @@ function registerPropertyAlertRoutes(app, supabase) {
     if (!UUID_RE.test(subscriptionId)) {
       return res.status(400).json({success: false, error: 'מזהה משתמש לא תקין'});
     }
-    const {data, error} = await supabase
+    let {data, error} = await supabase
       .from('subscriptions')
-      .select('id, subscription_type, email, property_email_alerts, property_alert_categories')
+      .select('id, subscription_type, email, property_email_alerts, property_alert_categories, property_alert_criteria')
       .eq('id', subscriptionId)
       .maybeSingle();
+    if (error && isMissingCriteriaColumn(error)) {
+      ({data, error} = await supabase
+        .from('subscriptions')
+        .select('id, subscription_type, email, property_email_alerts, property_alert_categories')
+        .eq('id', subscriptionId)
+        .maybeSingle());
+    }
     if (error) {
       if (isMissingColumn(error)) {
         return res.json({
           success: true,
           enabled: false,
           categories: [],
+          criteria: normalizeCriteria(null),
           options: CATEGORIES,
           schemaReady: false,
         });
@@ -408,6 +559,7 @@ function registerPropertyAlertRoutes(app, supabase) {
       success: true,
       enabled: data.property_email_alerts === true,
       categories: normalizeCategories(data.property_alert_categories),
+      criteria: normalizeCriteria(data.property_alert_criteria),
       email: data.email || '',
       options: CATEGORIES,
       schemaReady: true,
@@ -421,6 +573,7 @@ function registerPropertyAlertRoutes(app, supabase) {
     }
     const enabled = req.body && req.body.enabled === true;
     const categories = normalizeCategories(req.body && req.body.categories);
+    const criteria = normalizeCriteria(req.body && req.body.criteria);
     const {data: existing, error: readError} = await supabase
       .from('subscriptions')
       .select('id, subscription_type')
@@ -430,13 +583,20 @@ function registerPropertyAlertRoutes(app, supabase) {
     if (!existing || existing.subscription_type !== 'broker') {
       return res.status(404).json({success: false, error: 'ההתראות זמינות למתווכים'});
     }
-    const {error} = await supabase
+    let {error} = await supabase
       .from('subscriptions')
       .update({
         property_email_alerts: enabled,
         property_alert_categories: categories,
+        property_alert_criteria: criteria,
       })
       .eq('id', subscriptionId);
+    if (error && isMissingCriteriaColumn(error)) {
+      ({error} = await supabase
+        .from('subscriptions')
+        .update({property_email_alerts: enabled, property_alert_categories: categories})
+        .eq('id', subscriptionId));
+    }
     if (error) {
       if (isMissingColumn(error)) {
         return res.status(503).json({
@@ -446,14 +606,17 @@ function registerPropertyAlertRoutes(app, supabase) {
       }
       return res.status(500).json({success: false, error: error.message});
     }
-    res.json({success: true, enabled, categories});
+    res.json({success: true, enabled, categories, criteria});
   });
 }
 
 module.exports = {
   CATEGORIES,
   registerPropertyAlertRoutes,
-  notifyNewPropertyEmail,
+  notifyNewPropertyChat,
+  findMatchingAdIds,
+  adMatchesAlert,
+  normalizeCriteria,
   sendPropertyAlertSample,
   buildEmailHtml,
 };

@@ -5,7 +5,7 @@ const { createClient } = require('@supabase/supabase-js');
 const multer = require('multer');
 const { Pool } = require('pg');
 const { Resend } = require('resend');
-const { registerPropertyAlertRoutes, notifyNewPropertyEmail } = require('./propertyAlerts');
+const { registerPropertyAlertRoutes, notifyNewPropertyChat, findMatchingAdIds } = require('./propertyAlerts');
 const { registerSupportTidioRoutes, tidioPublicKey } = require('./supportTidio');
 const muxVideo = require('./muxVideo');
 const chatPush = require('./chatPush');
@@ -7846,13 +7846,27 @@ app.get('/api/listings', async (req, res) => {
       }
       return out;
     };
+    // "עדכון נכסים חדשים": ads matching this broker's saved alert criteria (favorites-style list).
+    const alertMatchesFor =
+      typeof req.query.alert_matches_for === 'string' ? req.query.alert_matches_for.trim() : '';
     const favoritesOnly =
       req.query.favorites_only === 'true' ||
       req.query.favorites_only === true ||
-      req.query.liked_only === 'true';
+      req.query.liked_only === 'true' ||
+      !!alertMatchesFor;
 
     let favoriteAdIds = null;
-    if (favoritesOnly) {
+    if (alertMatchesFor) {
+      try {
+        favoriteAdIds = await findMatchingAdIds(supabase, alertMatchesFor);
+      } catch (e) {
+        console.warn('property alert matches:', e.message);
+        favoriteAdIds = [];
+      }
+      if (favoriteAdIds.length === 0) {
+        return res.json({ success: true, listings: [] });
+      }
+    } else if (favoritesOnly) {
       if (!userIdParam) {
         return res.status(400).json({
           success: false,
@@ -9333,10 +9347,16 @@ async function findOrCreateDirectConversationByEmail(
 }
 
 /** Tolerant insert — degrades gracefully if migration-chat-professional-notification.sql hasn't run yet. */
-async function insertProfessionalNotificationMessage({ conversationId, receiverEmail, body, listingId }) {
+async function insertProfessionalNotificationMessage({
+  conversationId,
+  receiverEmail,
+  body,
+  listingId,
+  senderEmail = PROFESSIONAL_UPDATES_SENDER_EMAIL,
+}) {
   const basePayload = {
     conversation_id: conversationId,
-    sender_id: PROFESSIONAL_UPDATES_SENDER_EMAIL,
+    sender_id: senderEmail,
     receiver_id: receiverEmail,
     body,
     listing_id: listingId,
@@ -9356,6 +9376,39 @@ async function insertProfessionalNotificationMessage({ conversationId, receiverE
     return false;
   }
   return true;
+}
+
+/** System sender for broker "עדכון נכסים חדשים" alerts (sync with pi-front chatDefaults). */
+const PROPERTY_ALERTS_SENDER_EMAIL = 'alerts@pi-property-alerts.internal';
+const PROPERTY_ALERTS_SENDER_NAME = 'עדכון נכסים חדשים';
+
+/** One property alert: DM from the "עדכון נכסים חדשים" bot with the listing attached. */
+async function sendPropertyAlertChat({ receiverEmail, body, listingId }) {
+  const convId = await findOrCreateDirectConversationByEmail(
+    PROPERTY_ALERTS_SENDER_EMAIL,
+    receiverEmail,
+    { displayNameA: PROPERTY_ALERTS_SENDER_NAME },
+  );
+  if (!convId) return false;
+  const ok = await insertProfessionalNotificationMessage({
+    conversationId: convId,
+    receiverEmail,
+    body,
+    listingId,
+    senderEmail: PROPERTY_ALERTS_SENDER_EMAIL,
+  });
+  if (ok) {
+    await chatPush.notifyChatMessage(supabase, {
+      conversationId: convId,
+      senderEmail: PROPERTY_ALERTS_SENDER_EMAIL,
+      recipientEmails: [receiverEmail],
+      body,
+      mediaType: null,
+      listingShare: true,
+      isGroup: false,
+    });
+  }
+  return ok;
 }
 
 /**
@@ -12475,7 +12528,7 @@ app.post('/api/listings', async (req, res) => {
 
     if (!adIsFeedPost && ad.status === 'published' && ad.is_frozen !== true) {
       try {
-        await notifyNewPropertyEmail(supabase, resend, ad);
+        await notifyNewPropertyChat(supabase, ad, sendPropertyAlertChat);
       } catch (alertErr) {
         console.error('[property-alerts] create hook failed:', alertErr.message);
       }
@@ -12614,7 +12667,7 @@ app.put('/api/listings/:id', async (req, res) => {
       ad.is_frozen !== true
     ) {
       try {
-        await notifyNewPropertyEmail(supabase, resend, ad);
+        await notifyNewPropertyChat(supabase, ad, sendPropertyAlertChat);
       } catch (alertErr) {
         console.error('[property-alerts] update hook failed:', alertErr.message);
       }
