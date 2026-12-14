@@ -2425,6 +2425,121 @@ app.get('/api/subscription/email-available', async (req, res) => {
   }
 });
 
+// ---------------------------------------------------------------------------
+// Email code for private (regular) users who sign up with email + password.
+// Apple / Google sign-ups don't need it. Stateless: the code is never stored;
+// the client gets a signed token (email + expiry + HMAC of the code) and sends
+// it back with the code to POST /api/users/register-regular.
+// ---------------------------------------------------------------------------
+const REGULAR_EMAIL_CODE_TTL_MS = 15 * 60 * 1000;
+
+function regularEmailCodeKey() {
+  return crypto
+    .createHash('sha256')
+    .update(`regular-email-code:${process.env.REGULAR_EMAIL_CODE_SECRET || supabaseKey || ''}`)
+    .digest();
+}
+
+function regularEmailCodeSignature(email, code, exp) {
+  return crypto
+    .createHmac('sha256', regularEmailCodeKey())
+    .update(`${email}|${code}|${exp}`)
+    .digest('hex');
+}
+
+function makeRegularEmailCodeToken(email, code) {
+  const exp = Date.now() + REGULAR_EMAIL_CODE_TTL_MS;
+  const sig = regularEmailCodeSignature(email, code, exp);
+  return Buffer.from(JSON.stringify({e: email, x: exp, s: sig})).toString('base64url');
+}
+
+/** Returns null when the code is valid for this email, otherwise a Hebrew error message. */
+function checkRegularEmailCode(email, code, token) {
+  const codeStr = String(code || '').replace(/\D/g, '');
+  if (!codeStr || !token) return 'אנא הזן את קוד האימות שנשלח למייל';
+  let payload;
+  try {
+    payload = JSON.parse(Buffer.from(String(token), 'base64url').toString('utf8'));
+  } catch (_) {
+    return 'קוד האימות אינו תקין. בקש קוד חדש.';
+  }
+  if (!payload || payload.e !== email || !Number.isFinite(payload.x)) {
+    return 'קוד האימות אינו תקין. בקש קוד חדש.';
+  }
+  if (Date.now() > payload.x) return 'פג תוקף הקוד. בקש קוד חדש.';
+  const expected = regularEmailCodeSignature(email, codeStr, payload.x);
+  const a = Buffer.from(expected, 'hex');
+  const b = Buffer.from(String(payload.s || ''), 'hex');
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+    return 'קוד האימות שגוי';
+  }
+  return null;
+}
+
+const sendRegularSignupCodeEmail = async (email, code) => {
+  if (resend) {
+    try {
+      await resend.emails.send({
+        from: process.env.EMAIL_FROM || 'onboarding@resend.dev',
+        to: email,
+        subject: 'קוד אימות - הרשמה ל-PI',
+        html: `
+          <div dir="rtl" style="font-family: Arial, sans-serif; text-align: right;">
+            <h2>שלום,</h2>
+            <p>תודה על הרשמתך ל-PI.</p>
+            <p>קוד האימות שלך הוא:</p>
+            <div style="background-color: #f0f0f0; padding: 20px; text-align: center; font-size: 32px; font-weight: bold; margin: 20px 0; border-radius: 8px;">
+              ${code}
+            </div>
+            <p>קוד זה תקף ל-15 דקות.</p>
+            <p>אם לא ביקשת קוד זה, אנא התעלם מהמייל.</p>
+            <p>בברכה,<br>צוות PI</p>
+          </div>
+        `,
+      });
+      console.log('[users/register-regular/send-code] email sent via Resend');
+      return true;
+    } catch (error) {
+      console.error('[users/register-regular/send-code] Resend error:', error);
+    }
+  }
+  console.log(`[users/register-regular/send-code] (no email provider) code for ${email}: ${code}`);
+  return false;
+};
+
+// POST /api/users/register-regular/send-code { email } → { success, token }
+app.post('/api/users/register-regular/send-code', async (req, res) => {
+  try {
+    const emailNorm = String((req.body || {}).email || '').trim().toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailNorm)) {
+      return res.status(400).json({success: false, error: 'כתובת מייל לא תקינה'});
+    }
+    const {data: existing, error: existingErr} = await supabase
+      .from('subscriptions')
+      .select('id')
+      .ilike('email', emailNorm)
+      .limit(1)
+      .maybeSingle();
+    if (existingErr) {
+      return res.status(500).json({success: false, error: existingErr.message});
+    }
+    if (existing) return registrationEmailTakenResponse(res);
+
+    const code = crypto.randomInt(100000, 1000000).toString();
+    const sent = await sendRegularSignupCodeEmail(emailNorm, code);
+    if (!sent) {
+      return res.status(502).json({
+        success: false,
+        error: 'לא הצלחנו לשלוח את קוד האימות למייל. נסה שוב בעוד רגע.',
+      });
+    }
+    return res.json({success: true, token: makeRegularEmailCodeToken(emailNorm, code)});
+  } catch (err) {
+    console.error('[users/register-regular/send-code] unexpected:', err);
+    return res.status(500).json({success: false, error: err?.message || 'Unexpected error'});
+  }
+});
+
 // POST /api/users/register-regular – upsert a regular (subscription_type='user') verified subscription by email
 // Returns the existing or newly created subscription so the client always gets a real UUID `id`.
 app.post('/api/users/register-regular', async (req, res) => {
@@ -2533,6 +2648,18 @@ app.post('/api/users/register-regular', async (req, res) => {
         success: false,
         error: `הסיסמה חייבת להכיל לפחות ${MIN_PASSWORD_LENGTH} תווים`,
       });
+    }
+
+    // New email + password sign-up: check the emailed code. Apps older than the
+    // code screen send none; they are let through unless REQUIRE_REGULAR_EMAIL_CODE=true.
+    const emailCode = body.email_code ?? body.emailCode;
+    const emailCodeToken = body.email_code_token ?? body.emailCodeToken;
+    const requireEmailCode = process.env.REQUIRE_REGULAR_EMAIL_CODE === 'true';
+    if (emailCode != null || emailCodeToken != null || requireEmailCode) {
+      const codeError = checkRegularEmailCode(emailNorm, emailCode, emailCodeToken);
+      if (codeError) {
+        return res.status(400).json({success: false, error: codeError, code: 'EMAIL_CODE_INVALID'});
+      }
     }
 
     const insertRow = {
