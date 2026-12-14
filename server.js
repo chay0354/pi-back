@@ -2479,7 +2479,7 @@ function checkRegularEmailCode(email, code, token) {
 const sendRegularSignupCodeEmail = async (email, code) => {
   if (resend) {
     try {
-      await resend.emails.send({
+      const result = await resend.emails.send({
         from: process.env.EMAIL_FROM || 'onboarding@resend.dev',
         to: email,
         subject: 'קוד אימות - הרשמה ל-PI',
@@ -2497,7 +2497,12 @@ const sendRegularSignupCodeEmail = async (email, code) => {
           </div>
         `,
       });
-      console.log('[users/register-regular/send-code] email sent via Resend');
+      // Resend v6 reports API failures in result.error instead of throwing.
+      if (result?.error) {
+        console.error('[users/register-regular/send-code] Resend rejected:', result.error);
+        return false;
+      }
+      console.log('[users/register-regular/send-code] email sent via Resend', result?.data?.id || '');
       return true;
     } catch (error) {
       console.error('[users/register-regular/send-code] Resend error:', error);
