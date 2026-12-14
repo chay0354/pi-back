@@ -2893,9 +2893,10 @@ function getAppleClientIds() {
     .split(',')
     .map(s => s.trim())
     .filter(Boolean);
-  if (fromEnv.length) return fromEnv;
-  // Default iOS bundle id for this app.
-  return ['com.pi.frontend'];
+  // iOS bundle ids of this app: app.pi2701.com is the App Store Connect app
+  // (TestFlight builds from 1.0.11 on); com.pi.frontend is older builds.
+  const builtIn = ['app.pi2701.com', 'com.pi.frontend'];
+  return [...new Set([...fromEnv, ...builtIn])];
 }
 
 let appleJosePromise = null;
