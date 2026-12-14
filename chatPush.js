@@ -39,6 +39,20 @@ async function registerPushToken(supabase, { token, email, subscriptionId, platf
     { onConflict: 'token' },
   );
   if (error) throw error;
+
+  // One device per account and platform: drop this account's older tokens for
+  // the same platform. A phone that moved to a new build (or reinstalled) got a
+  // new token while the old one still delivered, so every push arrived twice.
+  const plat = platform ? String(platform).slice(0, 20) : '';
+  if (plat) {
+    const { error: cleanupError } = await supabase
+      .from('push_tokens')
+      .delete()
+      .eq('user_email', userEmail)
+      .eq('platform', plat)
+      .neq('token', t);
+    if (cleanupError) console.warn('[chatPush] old token cleanup failed', cleanupError.message);
+  }
 }
 
 async function unregisterPushToken(supabase, token) {
