@@ -9477,12 +9477,23 @@ async function notifyProfessionalsAboutPost(ad, requestedTypesRaw) {
         { displayNameA: PROFESSIONAL_UPDATES_SENDER_NAME },
       );
       if (!convId) continue;
-      await insertProfessionalNotificationMessage({
+      const ok = await insertProfessionalNotificationMessage({
         conversationId: convId,
         receiverEmail,
         body,
         listingId: ad.id,
       });
+      if (ok) {
+        await chatPush.notifyChatMessage(supabase, {
+          conversationId: convId,
+          senderEmail: PROFESSIONAL_UPDATES_SENDER_EMAIL,
+          recipientEmails: [receiverEmail],
+          body,
+          mediaType: null,
+          listingShare: true,
+          isGroup: false,
+        });
+      }
     } catch (notifyErr) {
       console.error(
         '[professional-notify] failed for',
