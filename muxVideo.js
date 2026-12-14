@@ -27,6 +27,11 @@ function isProcessingEnabled() {
 function isVideoUrl(url) {
   const s = String(url || '').trim().toLowerCase();
   if (!s) return false;
+  // The storage bucket is called "user-pohto-video", so every upload URL
+  // contains "video". Image files must never go to Mux (a .jpg story got an
+  // HLS URL and the app showed a black screen).
+  if (/\.(jpe?g|png|gif|webp|heic|heif|avif|bmp)(\?|#|$)/i.test(s)) return false;
+  if (/\/images?\//i.test(s)) return false;
   if (/\.(mp4|webm|mov|m4v|mkv)(\?|#|$)/i.test(s)) return true;
   if (/\/videos?\//i.test(s)) return true;
   if (s.includes('video')) return true;
@@ -354,6 +359,15 @@ function shapeStorySlideFields(row, kind) {
   if (kind === 'story') {
     const source = resolveStorySourceUrl(row);
     if (!source) return null;
+    if (!isVideoUrl(source)) {
+      // Image story: never hand the app an HLS URL it would try to show.
+      return {
+        media_url: source,
+        media_playback_url: null,
+        media_hls_url: null,
+        video_status: null,
+      };
+    }
     return {
       media_url: source,
       media_playback_url: resolveStoryPlaybackUrl(row),
