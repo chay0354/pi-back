@@ -11616,13 +11616,19 @@ const PLAY_STORE_URL =
 const APP_STORE_URL =
   process.env.APP_STORE_URL ||
   'https://apps.apple.com/search?term=pi%202701';
-/** Try the installed app first (deep link to that post), then fall back to the store. */
+/** The website; phones get the app itself in the browser and open the shared post there. */
+const PHONE_SITE_URL = (
+  process.env.PHONE_SITE_URL || 'https://pi-web-two.vercel.app'
+).replace(/\/+$/, '');
+/** Android: try the installed app first (deep link to that post), then the website. */
 const SHARE_TRY_OPEN_APP =
   String(process.env.SHARE_TRY_OPEN_APP || 'true').toLowerCase() !== 'false';
 
 /**
  * Public share landing page. WhatsApp / Facebook / etc. open this HTTPS link.
- * If Pi is installed it opens that exact post; otherwise the matching app store.
+ * Phones open that exact post on the website, with no store and no sign-up. Android tries
+ * the installed app first; Safari would show an error when the app is missing, so iPhone doesn't.
+ * Computers see links to the stores.
  */
 app.get('/p/:id', async (req, res) => {
   const id = String(req.params.id || '').trim().toLowerCase();
@@ -11630,7 +11636,7 @@ app.get('/p/:id', async (req, res) => {
     return res.status(404).type('html').send('<!doctype html><html lang="he"><body>לא נמצא</body></html>');
   }
   let title = 'פוסט מפי 2701';
-  let description = 'הורידו את פי 2701 כדי לצפות בפוסט';
+  let description = 'צפו בפוסט בפי 2701';
   let image = '';
   try {
     const {data} = await supabase
@@ -11654,7 +11660,8 @@ app.get('/p/:id', async (req, res) => {
   }
   const publicUrl = `https://pi-back.vercel.app/p/${id}`;
   const appUrl = `pifrontend://post/${id}`;
-  const intentUrl = `intent://post/${id}#Intent;scheme=pifrontend;package=${ANDROID_PACKAGE_ID};S.browser_fallback_url=${encodeURIComponent(PLAY_STORE_URL)};end`;
+  const siteUrl = `${PHONE_SITE_URL}/m/?post=${id}`;
+  const intentUrl = `intent://post/${id}#Intent;scheme=pifrontend;package=${ANDROID_PACKAGE_ID};S.browser_fallback_url=${encodeURIComponent(siteUrl)};end`;
   const safeTitle = escapeHtmlAttr(title);
   const safeDesc = escapeHtmlAttr(description);
   const safeImage = escapeHtmlAttr(image);
@@ -11696,26 +11703,22 @@ app.get('/p/:id', async (req, res) => {
       var ua = navigator.userAgent || '';
       var android = /android/i.test(ua);
       var ios = /iphone|ipad|ipod/i.test(ua);
-      var playUrl = ${JSON.stringify(PLAY_STORE_URL)};
-      var appStoreUrl = ${JSON.stringify(APP_STORE_URL)};
-      var tryApp = ${SHARE_TRY_OPEN_APP ? 'true' : 'false'};
-      var appUrl = ${JSON.stringify(appUrl)};
-      var intentUrl = ${JSON.stringify(intentUrl)};
-      var storeUrl = android ? playUrl : (ios ? appStoreUrl : '');
-      var storeTimer = null;
+      var siteUrl = ${JSON.stringify(siteUrl)};
+      var tryApp = android && ${SHARE_TRY_OPEN_APP ? 'true' : 'false'};
+      var siteTimer = null;
       var leftForApp = false;
-      function goStore() {
+      function goSite() {
         if (leftForApp || document.hidden) return;
-        if (storeUrl) window.location.replace(storeUrl);
+        window.location.replace(siteUrl);
       }
-      function cancelStore() {
+      function cancelSite() {
         leftForApp = true;
-        if (storeTimer) clearTimeout(storeTimer);
+        if (siteTimer) clearTimeout(siteTimer);
       }
       document.addEventListener('visibilitychange', function(){
-        if (document.hidden) cancelStore();
+        if (document.hidden) cancelSite();
       });
-      window.addEventListener('pagehide', cancelStore);
+      window.addEventListener('pagehide', cancelSite);
       if (!android && !ios) {
         document.documentElement.classList.add('is-desktop');
         document.addEventListener('DOMContentLoaded', function(){
@@ -11724,10 +11727,10 @@ app.get('/p/:id', async (req, res) => {
         return;
       }
       if (tryApp) {
-        storeTimer = setTimeout(goStore, 1800);
-        try { window.location.href = android ? intentUrl : appUrl; } catch (e) {}
+        siteTimer = setTimeout(goSite, 1200);
+        try { window.location.href = ${JSON.stringify(intentUrl)}; } catch (e) {}
       } else {
-        goStore();
+        goSite();
       }
     })();
   </script>
@@ -11736,24 +11739,15 @@ app.get('/p/:id', async (req, res) => {
   <div class="card">
     <h1>פי 2701</h1>
     <p>${safeDesc}</p>
-    <p class="one-store">פותחים את הפרסום באפליקציה…</p>
+    <p class="one-store">פותחים את הפרסום…</p>
     <a class="btn one-store" id="appBtn" href="${escapeHtmlAttr(appUrl)}">פתח באפליקציה</a>
-    <a class="btn ghost one-store" id="storeBtn" href="${safePlay}">פתח בחנות</a>
+    <a class="btn ghost one-store" href="${escapeHtmlAttr(siteUrl)}">המשך באתר</a>
     <div class="stores">
       <p>הורידו את פי 2701</p>
       <a class="btn" href="${safePlay}">Google Play</a>
       <a class="btn" href="${safeAppStore}">App Store</a>
     </div>
   </div>
-  <script>
-    (function(){
-      var ua = navigator.userAgent || '';
-      var btn = document.getElementById('storeBtn');
-      if (!btn) return;
-      if (/iphone|ipad|ipod/i.test(ua)) btn.href = ${JSON.stringify(APP_STORE_URL)};
-      else btn.href = ${JSON.stringify(PLAY_STORE_URL)};
-    })();
-  </script>
 </body>
 </html>`);
 });
