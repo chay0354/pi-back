@@ -393,7 +393,17 @@ function scheduleVideoProcessing(supabase, kind, rowId, sourceUrl) {
   scheduleProcessing(supabase, kind, rowId, sourceUrl);
 }
 
+async function deleteAsset(assetId) {
+  if (!isConfigured()) return;
+  try {
+    await muxFetch(`/assets/${encodeURIComponent(assetId)}`, {method: 'DELETE'});
+  } catch (err) {
+    if (err.statusCode !== 404) throw err;
+  }
+}
+
 module.exports = {
+  deleteAsset,
   isConfigured,
   isProcessingEnabled,
   isVideoUrl,

@@ -8,6 +8,8 @@ const { Resend } = require('resend');
 const { registerPropertyAlertRoutes, notifyNewPropertyChat, findMatchingAdIds } = require('./propertyAlerts');
 const { registerSupportTidioRoutes, tidioPublicKey } = require('./supportTidio');
 const muxVideo = require('./muxVideo');
+const { createAccountSafety } = require('./accountSafety');
+const { hasOffensiveText, CONTENT_BLOCKED_MESSAGE } = require('./contentFilter');
 const chatPush = require('./chatPush');
 const twilioVirtualNumbers = require('./twilioVirtualNumbers');
 const {
@@ -131,7 +133,7 @@ async function applyPromoCodeToSubscription(subscriptionId, codeRaw) {
     .maybeSingle();
 
   if (subErr || !subscription) {
-    const err = new Error('מנוי לא נמצא');
+    const err = new Error('חשבון לא נמצא');
     err.statusCode = 404;
     throw err;
   }
@@ -547,7 +549,7 @@ const sendVerificationEmail = async (email, verificationCode, subscriptionType) 
     professional: 'בעלי מקצוע'
   };
   
-  const typeName = typeNames[subscriptionType] || 'מנוי';
+  const typeName = typeNames[subscriptionType] || 'עסקיים';
   
   // Try Resend first (if configured)
   if (resend) {
@@ -555,11 +557,11 @@ const sendVerificationEmail = async (email, verificationCode, subscriptionType) 
       await resend.emails.send({
         from: process.env.EMAIL_FROM || 'onboarding@resend.dev', // Use Resend test domain if not configured
         to: email,
-        subject: `קוד אימות - מנוי ${typeName}`,
+        subject: `קוד אימות - חשבון ${typeName}`,
         html: `
           <div dir="rtl" style="font-family: Arial, sans-serif; text-align: right;">
             <h2>שלום,</h2>
-            <p>תודה על הרשמתך למנוי ${typeName}.</p>
+            <p>תודה על פתיחת חשבון ${typeName}.</p>
             <p>קוד האימות שלך הוא:</p>
             <div style="background-color: #f0f0f0; padding: 20px; text-align: center; font-size: 32px; font-weight: bold; margin: 20px 0; border-radius: 8px;">
               ${verificationCode}
@@ -581,7 +583,7 @@ const sendVerificationEmail = async (email, verificationCode, subscriptionType) 
   // Fallback: log to console (for development)
   console.log(`\n📧 === VERIFICATION EMAIL ===`);
   console.log(`To: ${email}`);
-  console.log(`Subject: קוד אימות - מנוי ${typeName}`);
+  console.log(`Subject: קוד אימות - חשבון ${typeName}`);
   console.log(`Code: ${verificationCode}`);
   console.log(`==========================\n`);
   return false;
@@ -590,7 +592,7 @@ const sendVerificationEmail = async (email, verificationCode, subscriptionType) 
 /** Send login password after forgot-password (stored as hash only — email contains new password). */
 const sendPasswordRecoveryEmail = async (email, passwordPlain, subscriptionType) => {
   const typeNames = { broker: 'מתווכים', company: 'חברות', professional: 'בעלי מקצוע' };
-  const typeName = typeNames[subscriptionType] || 'מנוי';
+  const typeName = typeNames[subscriptionType] || 'עסקיים';
   const safePassword = String(passwordPlain || '')
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
@@ -977,43 +979,7 @@ function haversineDistanceKmServer(a, b) {
   return normalizeDistanceKm(6371 * 2 * Math.atan2(Math.sqrt(h), Math.sqrt(1 - h)));
 }
 
-async function measureDistanceWithGeminiCoords(origin, destinationCoords, destinationAddress) {
-  const lat = Number(origin?.latitude);
-  const lon = Number(origin?.longitude);
-  const destLat = Number(destinationCoords?.latitude);
-  const destLon = Number(destinationCoords?.longitude);
-  const dest = String(destinationAddress || '').trim();
-
-  const prompt = `You are a precise geographic calculator.
-Point A (user phone GPS in Israel): latitude ${lat}, longitude ${lon}
-Point B (property "${dest.slice(0, 120)}"): latitude ${destLat}, longitude ${destLon}
-
-Calculate ONLY the straight-line great-circle distance in kilometers between A and B (NOT driving distance).
-Round to one decimal place.
-
-Output strict JSON only: {"distanceKm": number}`;
-
-  const gemini = await callGeminiJsonPrompt(prompt, 128);
-  if (!gemini.ok) {
-    return {
-      ok: false,
-      status: gemini.status || 502,
-      error: gemini.error || 'AI request failed',
-    };
-  }
-  try {
-    const parsed = parseGeminiJsonText(gemini.textPart);
-    const distanceKm = normalizeDistanceKm(parsed?.distanceKm);
-    if (distanceKm == null) {
-      return { ok: false, status: 502, error: 'AI returned invalid distance' };
-    }
-    return { ok: true, distanceKm, destinationCoords };
-  } catch (parseErr) {
-    console.error('Gemini distance: unparseable response:', gemini.textPart);
-    return { ok: false, status: 502, error: 'AI returned invalid response' };
-  }
-}
-
+/** The phone's location stays on our server: distances are computed here, not by an AI service. */
 // POST /api/ai/distance - body: { origin: { latitude, longitude }, destinationAddress }
 app.post('/api/ai/distance', async (req, res) => {
   try {
@@ -1036,39 +1002,21 @@ app.post('/api/ai/distance', async (req, res) => {
       });
     }
 
-    const measured = await measureDistanceWithGeminiCoords(
+    const distanceKm = haversineDistanceKmServer(
       { latitude: lat, longitude: lon },
       destinationCoords,
-      dest,
     );
-    if (!measured.ok) {
-      const fallbackKm = haversineDistanceKmServer(
-        { latitude: lat, longitude: lon },
-        destinationCoords,
-      );
-      if (fallbackKm != null) {
-        return res.json({
-          success: true,
-          distanceKm: fallbackKm,
-          origin: { latitude: lat, longitude: lon },
-          destinationAddress: dest,
-          destinationCoords,
-          source: 'haversine_fallback',
-        });
-      }
-      return res.status(measured.status || 502).json({
-        success: false,
-        error: measured.error || 'AI request failed',
-      });
+    if (distanceKm == null) {
+      return res.status(502).json({ success: false, error: 'Could not compute distance' });
     }
 
     return res.json({
       success: true,
-      distanceKm: measured.distanceKm,
+      distanceKm,
       origin: { latitude: lat, longitude: lon },
       destinationAddress: dest,
-      destinationCoords: measured.destinationCoords,
-      source: 'gemini',
+      destinationCoords,
+      source: 'haversine',
     });
   } catch (err) {
     console.error('POST /api/ai/distance:', err);
@@ -1109,53 +1057,20 @@ app.post('/api/ai/distance-batch', async (req, res) => {
       return res.status(502).json({ success: false, error: 'Could not geocode destinations' });
     }
 
-    const prompt = `You are a precise geographic calculator.
-Origin phone GPS in Israel: latitude ${lat}, longitude ${lon}
-
-For each destination below, calculate ONLY the straight-line great-circle distance in kilometers from the origin to that destination (NOT driving distance). Round each to one decimal.
-
-DESTINATIONS (JSON with coordinates):
-${JSON.stringify(
-  resolved.map(r => ({
-    key: r.key,
-    address: r.address,
-    latitude: r.latitude,
-    longitude: r.longitude,
-  })),
-)}
-
-Output strict JSON only:
-{"distances":[{"key":"same key as input","distanceKm": number}]}`;
-
-    const gemini = await callGeminiJsonPrompt(prompt, 2048);
     const out = {};
-    if (gemini.ok) {
-      try {
-        const parsed = parseGeminiJsonText(gemini.textPart);
-        for (const row of Array.isArray(parsed?.distances) ? parsed.distances : []) {
-          const key = String(row?.key || '').trim();
-          const km = normalizeDistanceKm(row?.distanceKm);
-          if (key && km != null) out[key] = km;
-        }
-      } catch (parseErr) {
-        console.error('Gemini distance-batch: unparseable response:', gemini.textPart);
-      }
-    }
-
     for (const item of resolved) {
-      if (out[item.key] != null) continue;
-      const fallbackKm = haversineDistanceKmServer(
+      const distanceKm = haversineDistanceKmServer(
         { latitude: lat, longitude: lon },
         { latitude: item.latitude, longitude: item.longitude },
       );
-      if (fallbackKm != null) out[item.key] = fallbackKm;
+      if (distanceKm != null) out[item.key] = distanceKm;
     }
 
     return res.json({
       success: true,
       distances: out,
       origin: { latitude: lat, longitude: lon },
-      source: gemini.ok ? 'gemini' : 'haversine_fallback',
+      source: 'haversine',
     });
   } catch (err) {
     console.error('POST /api/ai/distance-batch:', err);
@@ -1164,16 +1079,13 @@ Output strict JSON only:
 });
 
 /**
- * Test-only skip verify. Enabled by default; set ALLOW_SKIP_EMAIL_VERIFICATION=0 to disable.
+ * Test-only skip verify. Off unless ALLOW_SKIP_EMAIL_VERIFICATION=1 (local development).
  */
 function allowSkipEmailVerificationTest() {
   const v = String(process.env.ALLOW_SKIP_EMAIL_VERIFICATION || '')
     .trim()
     .toLowerCase();
-  if (v === 'false' || v === '0' || v === 'no' || v === 'off') {
-    return false;
-  }
-  return true;
+  return v === 'true' || v === '1' || v === 'yes' || v === 'on';
 }
 
 /** Assign subscriber number and mark subscription verified (shared by /verify and test skip). */
@@ -1768,7 +1680,6 @@ app.post('/api/subscription/submit', subscriptionSubmitParser, async (req, res) 
     res.json({
       success: true,
       subscriptionId: subscription.id,
-      verificationCode: verificationCode, // Remove in production
       verificationEmailDeferred: shouldDeferEmail,
       message: shouldDeferEmail
         ? 'Subscription saved. Set a password and tap send verification code to receive the email.'
@@ -2122,18 +2033,6 @@ app.post('/api/auth/login', async (req, res) => {
       });
     }
 
-    // Time-limited usage: base 3 months, extendable with coupons (3/6/12 months).
-    if (
-      subscription.access_expires_at &&
-      new Date(subscription.access_expires_at) < new Date()
-    ) {
-      return res.status(403).json({
-        success: false,
-        code: 'SUBSCRIPTION_EXPIRED',
-        error: 'תוקף המנוי הסתיים. לחידוש המנוי צרו קשר עם שירות הלקוחות.',
-      });
-    }
-
     res.json({
       success: true,
       subscription: sanitizeSubscriptionForClient(subscription),
@@ -2330,7 +2229,6 @@ app.post('/api/subscription/resend-code', async (req, res) => {
 
     res.json({
       success: true,
-      verificationCode: verificationCode, // Remove in production
       message: 'Verification code sent successfully',
     });
 
@@ -3314,8 +3212,18 @@ async function verifyAppleIdToken(idToken) {
     email: email || null,
     sub,
     emailVerified,
+    clientId: Array.isArray(payload.aud) ? payload.aud[0] : payload.aud,
   };
 }
+
+const accountSafety = createAccountSafety({
+  supabase,
+  resend,
+  codeSecret: process.env.REGULAR_EMAIL_CODE_SECRET || supabaseKey,
+  verifyPassword,
+  verifyAppleIdToken,
+});
+accountSafety.registerRoutes(app);
 
 function isMissingAppleUserIdColumnError(err) {
   const msg = String((err && err.message) || err || '');
@@ -3459,7 +3367,8 @@ async function upsertSocialRegularUser({
     };
   }
 
-  if (!phoneFromClient) {
+  // Apple sign-up must work without asking for anything Apple didn't provide.
+  if (!phoneFromClient && (intent === 'login' || !appleUserId)) {
     if (intent === 'login') {
       return {
         status: 404,
@@ -5208,6 +5117,9 @@ app.post('/api/chat/groups', async (req, res) => {
         : null;
 
     if (!creator) return res.status(400).json({ success: false, error: 'creator_email required' });
+    if (hasOffensiveText(titleIn)) {
+      return res.status(422).json({ success: false, error: CONTENT_BLOCKED_MESSAGE });
+    }
     if (memberEmails.length < 1) return res.status(400).json({ success: false, error: 'At least one member required' });
 
     const creatorSubIdRaw =
@@ -5587,6 +5499,9 @@ app.patch('/api/chat/group-title', async (req, res) => {
       return res.status(400).json({ success: false, error: 'user_email and conversation_id required' });
     }
     if (!titleIn) return res.status(400).json({ success: false, error: 'title required' });
+    if (hasOffensiveText(titleIn)) {
+      return res.status(422).json({ success: false, error: CONTENT_BLOCKED_MESSAGE });
+    }
 
     const { data: actorSub } = await supabase
       .from('subscriptions')
@@ -5920,6 +5835,11 @@ app.get('/api/chat/group-messages', async (req, res) => {
       return res.status(500).json({ success: false, error: loadErr?.message || 'Unable to load group messages' });
     }
 
+    const blockedRefs = await accountSafety.blockedRefsFor(userEmail);
+    if (blockedRefs.size) {
+      list = list.filter(m => !blockedRefs.has(String(m.senderId || '').trim().toLowerCase()));
+    }
+
     let group = { title: 'קבוצה', profileImageUrl: null, description: null, groupKind: null };
     let convMeta = null;
     const [rAll, rCreator] = await Promise.all([
@@ -6106,6 +6026,7 @@ app.post('/api/chat/group-messages', async (req, res) => {
     const { data: parts } = await supabase.from('chat_participants').select('user_id').eq('conversation_id', convId);
     const members = (parts || []).map((p) => normEmail(p.user_id));
     if (!members.includes(senderEmail)) return res.status(403).json({ success: false, error: 'Not a participant' });
+    const pushMembers = await accountSafety.withoutBlockersOf(senderEmail, members);
 
     let listingToStore = null;
     if (listingIdForMessage) {
@@ -6161,7 +6082,7 @@ app.post('/api/chat/group-messages', async (req, res) => {
       await chatPush.notifyChatMessage(supabase, {
         conversationId: convId,
         senderEmail,
-        recipientEmails: members,
+        recipientEmails: pushMembers,
         body: bodyRaw,
         mediaType: mediaUrl ? mediaType : null,
         listingShare: listingShareToStore,
@@ -6187,7 +6108,7 @@ app.post('/api/chat/group-messages', async (req, res) => {
     await chatPush.notifyChatMessage(supabase, {
       conversationId: convId,
       senderEmail,
-      recipientEmails: members,
+      recipientEmails: pushMembers,
       body: bodyRaw,
       mediaType: mediaUrl ? mediaType : null,
       listingShare: listingShareToStore,
@@ -6320,10 +6241,15 @@ app.post('/api/company-reports', async (req, res) => {
   try {
     const body = req.body || {};
     const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-    const reportedSubscriptionId =
+    let reportedSubscriptionId =
       body.reported_subscription_id && uuidRegex.test(String(body.reported_subscription_id).trim())
         ? String(body.reported_subscription_id).trim()
         : null;
+    if (!reportedSubscriptionId && body.reported_user) {
+      // Chat knows the other person by e-mail.
+      const reported = await accountSafety.resolveSubscription(body.reported_user);
+      reportedSubscriptionId = reported?.id || null;
+    }
     if (!reportedSubscriptionId) {
       return res.status(400).json({
         success: false,
@@ -6342,7 +6268,20 @@ app.post('/api/company-reports', async (req, res) => {
           ? 'professional'
           : subjectTypeRaw === 'bnb'
             ? 'bnb'
+            : subjectTypeRaw === 'content'
+              ? 'content'
           : 'company';
+
+    // A specific comment, chat message or story inside the app.
+    const content_type =
+      subject_type === 'content' &&
+      ['comment', 'chat', 'story'].includes(String(body.content_type || ''))
+        ? String(body.content_type)
+        : null;
+    const content_id =
+      content_type && body.content_id != null
+        ? String(body.content_id).trim().slice(0, 200) || null
+        : null;
 
     const allowedCompany = new Set([
       'construction_quality',
@@ -6381,8 +6320,18 @@ app.post('/api/company-reports', async (req, res) => {
       'fraud',
       'other',
     ]);
+    const allowedContent = new Set([
+      'offensive_content',
+      'harassment',
+      'sexual_content',
+      'spam',
+      'fraud',
+      'other',
+    ]);
     const allowed =
-      subject_type === 'broker'
+      subject_type === 'content'
+        ? allowedContent
+        : subject_type === 'broker'
         ? allowedBroker
         : subject_type === 'professional'
           ? allowedProfessional
@@ -6454,6 +6403,7 @@ app.post('/api/company-reports', async (req, res) => {
       reporter_phone,
       reporter_email,
       reporter_subscription_id,
+      ...(content_type ? { content_type, content_id } : {}),
     };
 
     const { data: inserted, error } = await supabase
@@ -6476,6 +6426,20 @@ app.post('/api/company-reports', async (req, res) => {
       }
       return res.status(500).json({ success: false, error: msg });
     }
+
+    await accountSafety.notifyModerators(
+      'PI: דיווח חדש',
+      [
+        ['סוג', content_type || subject_type],
+        ['על מי', `${company_display_name || ''} (${reportedSubscriptionId})`],
+        ['מודעה', reported_listing_id],
+        ['מזהה התוכן', content_id],
+        ['סיבות', reason_keys.join(', ')],
+        ['תיאור', description],
+        ['המדווח', [reporter_name, reporter_email, reporter_phone].filter(Boolean).join(', ')],
+      ],
+      reporter_email,
+    );
 
     return res.json({ success: true, report: inserted });
   } catch (err) {
@@ -7402,6 +7366,9 @@ app.post('/api/reviews', async (req, res) => {
       !isNaN(parsedRating) &&
       parsedRating >= 1 &&
       parsedRating <= 5;
+    if (hasOffensiveText(commentStr)) {
+      return res.status(422).json({ success: false, error: CONTENT_BLOCKED_MESSAGE });
+    }
     if (!hasStarRating && !commentStr) {
       return res.status(400).json({
         success: false,
@@ -8724,6 +8691,10 @@ app.post('/api/stories', async (req, res) => {
       });
     }
 
+    if (hasOffensiveText(...publicTextsOf(generalDetails))) {
+      return res.status(422).json({ success: false, error: CONTENT_BLOCKED_MESSAGE });
+    }
+
     const eligibility = await assertStoryPublisherEligible(sid);
     if (!eligibility.ok) {
       return res.status(eligibility.status).json({
@@ -9940,7 +9911,9 @@ async function countUnreadChatMessagesForUser(userEmail) {
     }
   });
 
-  const inList = `(${refs
+  // Messages from people this user blocked are hidden, so they don't count either.
+  const ignoredSenders = [...refs, ...(await accountSafety.blockedRefsFor(userEmail))];
+  const inList = `(${ignoredSenders
     .map((r) => `"${String(r).replace(/"/g, '')}"`)
     .join(',')})`;
 
@@ -10481,7 +10454,15 @@ app.get('/api/chat/conversations', async (req, res) => {
         byOther[oid] = conv;
       }
     });
-    res.json({ success: true, conversations: Object.values(byOther) });
+    const blockedRefs = await accountSafety.blockedRefsFor(userEmail);
+    res.json({
+      success: true,
+      conversations: Object.values(byOther).filter(
+        conv =>
+          conv.isGroup ||
+          !blockedRefs.has(String(conv.otherUserEmail || '').trim().toLowerCase()),
+      ),
+    });
   } catch (err) {
     console.error('GET /api/chat/conversations:', err);
     res.status(500).json({ success: false, error: err.message });
@@ -11063,6 +11044,13 @@ app.post('/api/chat/messages', async (req, res) => {
     }
     if (mediaType && !mediaUrl) {
       return res.status(400).json({ success: false, error: 'media_url required when media_type is set' });
+    }
+    if (await accountSafety.isBlockedBetween(senderEmail, receiverEmail)) {
+      return res.status(403).json({
+        success: false,
+        code: 'USER_BLOCKED',
+        error: 'לא ניתן לשלוח הודעה למשתמש זה',
+      });
     }
 
     const offerKind = chatOfferKindFromBody(body);
@@ -12219,6 +12207,7 @@ app.get('/api/posts/:id/comments', async (req, res) => {
       .eq('ad_id', id)
       .order('created_at', { ascending: false });
     if (error) return res.status(500).json({ success: false, error: error.message });
+    const blockedRefs = await accountSafety.blockedRefsFor(userIdParam);
     let reactionByCommentId = {};
     if (userIdParam && rows && rows.length > 0) {
       try {
@@ -12236,7 +12225,9 @@ app.get('/api/posts/:id/comments', async (req, res) => {
     }
     return res.json({
       success: true,
-      comments: (rows || []).map(r => ({
+      comments: (rows || [])
+        .filter(r => !blockedRefs.has(String(r.user_id || '').trim().toLowerCase()))
+        .map(r => ({
         id: r.id,
         ad_id: r.ad_id,
         user_id: r.user_id,
@@ -12272,6 +12263,9 @@ app.post('/api/posts/:id/comments', async (req, res) => {
     }
     if (!text && !imageUrlRaw) {
       return res.status(400).json({ success: false, error: 'Comment text or image is required' });
+    }
+    if (hasOffensiveText(text)) {
+      return res.status(422).json({ success: false, error: CONTENT_BLOCKED_MESSAGE });
     }
     const { row: postRow, error: postErr } = await fetchAdRowWithFallback(
       id,
@@ -12532,7 +12526,7 @@ async function getCompanyListingQuotaError(adRecord) {
   if (countErr) return null;
 
   if (Number(count || 0) >= limit) {
-    return `עברת את המכסה — המנוי שלך מאפשר עד ${limit} מודעות פעילות. ניתן למחוק מודעה קיימת או לשדרג את המנוי. פרסום פוסטים נשאר ללא הגבלה.`;
+    return `עברת את המכסה — החשבון שלך מאפשר עד ${limit} מודעות פעילות. ניתן למחוק מודעה קיימת. פרסום פוסטים נשאר ללא הגבלה.`;
   }
   return null;
 }
@@ -12588,14 +12582,25 @@ async function getMarketerListingQuotaError(adRecord) {
   if (countErr) return null;
 
   if (Number(count || 0) >= limit) {
-    return `עברת את המכסה — המנוי שלך מאפשר עד ${limit} פרויקטים פעילים. ניתן למחוק פרויקט קיים או לשדרג את המנוי. פרסום פוסטים נשאר ללא הגבלה.`;
+    return `עברת את המכסה — החשבון שלך מאפשר עד ${limit} פרויקטים פעילים. ניתן למחוק פרויקט קיים. פרסום פוסטים נשאר ללא הגבלה.`;
   }
   return null;
+}
+
+/** Every free-text value people can read on a listing, post or story (links excluded). */
+function publicTextsOf(value) {
+  if (typeof value === 'string') return /^https?:\/\//i.test(value.trim()) ? [] : [value];
+  if (Array.isArray(value)) return value.flatMap(publicTextsOf);
+  if (value && typeof value === 'object') return Object.values(value).flatMap(publicTextsOf);
+  return [];
 }
 
 app.post('/api/listings', async (req, res) => {
   try {
     const adRecord = await buildAdRecordFromListingBody(req.body, supabase);
+    if (hasOffensiveText(...publicTextsOf(adRecord))) {
+      return res.status(422).json({ success: false, error: CONTENT_BLOCKED_MESSAGE });
+    }
 
     const quotaError = await getCompanyListingQuotaError(adRecord);
     if (quotaError) {
@@ -12700,6 +12705,9 @@ app.put('/api/listings/:id', async (req, res) => {
       return res.status(400).json({ success: false, error: 'Invalid listing id' });
     }
     const adRecord = await buildAdRecordFromListingBody(req.body, supabase);
+    if (hasOffensiveText(...publicTextsOf(adRecord))) {
+      return res.status(422).json({ success: false, error: CONTENT_BLOCKED_MESSAGE });
+    }
     const { data: existingAd } = await supabase
       .from('ads')
       .select(
