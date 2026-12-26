@@ -62,6 +62,16 @@ function createAccountSafety({supabase, resend, codeSecret, verifyPassword, veri
   }
 
   /** At most five wrong tries per account in 15 minutes. */
+  /** At most 3 deletion codes per account in 15 minutes (per server instance). */
+  const codesSent = new Map();
+  function tooManyCodes(id) {
+    const now = Date.now();
+    const recent = (codesSent.get(id) || []).filter(at => now - at < DELETE_CODE_TTL_MS);
+    if (recent.length >= 3) return true;
+    codesSent.set(id, [...recent, now]);
+    return false;
+  }
+
   function tooManyAttempts(id) {
     const entry = attempts.get(id);
     return Boolean(entry && entry.until > Date.now() && entry.count >= MAX_ATTEMPTS);
@@ -222,6 +232,9 @@ function createAccountSafety({supabase, resend, codeSecret, verifyPassword, veri
       }
       if (!useCode && sub.password_hash) return res.json({success: true, method: 'password'});
 
+      if (tooManyCodes(sub.id)) {
+        return fail(res, 429, 'נשלחו כבר כמה קודים. נסו שוב בעוד 15 דקות.');
+      }
       const code = crypto.randomInt(100000, 1000000).toString();
       const sent = await sendMail({
         to: sub.email,
