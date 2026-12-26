@@ -1191,6 +1191,152 @@ async function finalizeSubscriptionVerification(subscription) {
   return { updatedSubscription, subscriberNumber };
 }
 
+// ---------------------------------------------------------------------------
+// Second sign-up step for business accounts. After the emailed code is checked
+// the account stays 'pending_verification' with verified_at set, and a second
+// email carries a link. Only opening that link lets the account in.
+// The link is a plain confirmation for now; a payment page may replace it later.
+// ---------------------------------------------------------------------------
+const COMPLETION_LINK_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const COMPLETION_RESEND_WAIT_MS = 60 * 1000;
+const COMPLETION_MESSAGE_HE = 'נשלח אלייך מייל להשלמת התהליך';
+const PUBLIC_API_URL = (
+  process.env.PUBLIC_API_URL || 'https://pi-back.vercel.app'
+).replace(/\/+$/, '');
+
+function isAwaitingCompletion(subscription) {
+  return Boolean(
+    subscription &&
+      subscription.status === 'pending_verification' &&
+      subscription.verified_at,
+  );
+}
+
+function completionSignature(subscriptionId, exp) {
+  const key = crypto
+    .createHash('sha256')
+    .update(`signup-completion:${process.env.REGULAR_EMAIL_CODE_SECRET || supabaseKey || ''}`)
+    .digest();
+  return crypto.createHmac('sha256', key).update(`${subscriptionId}|${exp}`).digest('hex');
+}
+
+function createCompletionToken(subscriptionId) {
+  const exp = Date.now() + COMPLETION_LINK_TTL_MS;
+  return `${subscriptionId}.${exp}.${completionSignature(subscriptionId, exp)}`;
+}
+
+/** Returns {subscriptionId, expired}, or null when the token is not ours. */
+function readCompletionToken(token) {
+  const [subscriptionId, exp, signature] = String(token || '').split('.');
+  if (!subscriptionId || !/^\d+$/.test(exp || '') || !signature) return null;
+  const expected = Buffer.from(completionSignature(subscriptionId, exp));
+  const given = Buffer.from(signature);
+  if (given.length !== expected.length || !crypto.timingSafeEqual(given, expected)) {
+    return null;
+  }
+  return { subscriptionId, expired: Number(exp) < Date.now() };
+}
+
+async function sendCompletionEmail(email, subscriptionId) {
+  const link = `${PUBLIC_API_URL}/api/subscription/complete?token=${createCompletionToken(subscriptionId)}`;
+  if (!resend) {
+    console.log(`\n📧 === COMPLETION EMAIL ===\nTo: ${email}\nLink: ${link}\n==========================\n`);
+    return true;
+  }
+  try {
+    const { error } = await resend.emails.send({
+      from: process.env.EMAIL_FROM || 'onboarding@resend.dev',
+      to: email,
+      subject: 'השלמת ההרשמה ל-PI',
+      html: `
+        <div dir="rtl" style="font-family: Arial, sans-serif; text-align: right;">
+          <h2>שלום,</h2>
+          <p>המייל שלך אומת. כדי להשלים את ההרשמה ולהיכנס לחשבון, יש ללחוץ על הכפתור:</p>
+          <p style="text-align: center; margin: 28px 0;">
+            <a href="${link}" style="background-color: #F7C63A; color: #1e1d27; padding: 14px 32px; border-radius: 999px; font-size: 18px; font-weight: bold; text-decoration: none; display: inline-block;">אישור והשלמת ההרשמה</a>
+          </p>
+          <p>הקישור תקף ל-7 ימים.</p>
+          <p>אם לא נרשמת ל-PI, אפשר להתעלם מהמייל.</p>
+          <p>בברכה,<br>צוות PI</p>
+        </div>
+      `,
+    });
+    if (error) {
+      console.error('❌ Error sending completion email:', error.message || error);
+      return false;
+    }
+    return true;
+  } catch (error) {
+    console.error('❌ Error sending completion email:', error?.message || error);
+    return false;
+  }
+}
+
+/**
+ * Sends the completion email, at most once a minute per account. While an account
+ * waits for completion it has no code, so verification_code_expires_at holds the
+ * time of the last send.
+ */
+async function requestSignupCompletion(subscription) {
+  const lastSentRaw = isAwaitingCompletion(subscription)
+    ? subscription.verification_code_expires_at
+    : null;
+  if (lastSentRaw) {
+    const raw = String(lastSentRaw);
+    const lastSent = new Date(/(Z|[+-]\d{2}:?\d{2})$/.test(raw) ? raw : `${raw}Z`).getTime();
+    if (Date.now() - lastSent < COMPLETION_RESEND_WAIT_MS) return true;
+  }
+  const sent = await sendCompletionEmail(subscription.email, subscription.id);
+  const { error } = await supabase
+    .from('subscriptions')
+    .update({
+      verified_at: subscription.verified_at || new Date().toISOString(),
+      verification_code: null,
+      verification_code_expires_at: sent ? new Date().toISOString() : null,
+    })
+    .eq('id', subscription.id)
+    .eq('status', 'pending_verification');
+  if (error) {
+    const err = new Error('Failed to save the verification');
+    err.statusCode = 500;
+    throw err;
+  }
+  return sent;
+}
+
+/** Not a success reply on purpose: apps already installed show the text and stay out. */
+function completionRequiredResponse(res, subscription, sent) {
+  return res.status(403).json({
+    success: false,
+    code: 'COMPLETION_REQUIRED',
+    subscriptionId: subscription.id,
+    emailSent: sent,
+    error: sent
+      ? COMPLETION_MESSAGE_HE
+      : 'לא הצלחנו לשלוח את המייל להשלמת התהליך. אפשר לנסות שוב בעוד דקה.',
+  });
+}
+
+function completionPageHtml(title, text) {
+  return `<!DOCTYPE html>
+<html lang="he" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>${title}</title>
+<style>
+body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#1e1d27;color:#fff;font-family:Rubik,Arial,sans-serif;text-align:center}
+main{max-width:360px;padding:32px 24px}
+h1{font-size:26px;margin:0 0 12px}
+p{font-size:17px;line-height:1.6;margin:0 0 28px;color:rgba(255,255,255,.8)}
+a{display:inline-block;background:#F7C63A;color:#1e1d27;padding:14px 36px;border-radius:999px;font-size:18px;font-weight:bold;text-decoration:none}
+</style>
+</head>
+<body><main><h1>${title}</h1><p>${text}</p><a href="${PHONE_SITE_URL}">לאתר PI</a></main></body>
+</html>`;
+}
+
 // ==================== SUBSCRIPTION ENDPOINTS ====================
 
 const subscriptionSubmitUpload = upload.fields([
@@ -1715,6 +1861,19 @@ app.post('/api/subscription/verify', async (req, res) => {
       });
     }
 
+    // The code was already accepted and the second email is on its way.
+    if (subscriptionId) {
+      const { data: awaiting } = await supabase
+        .from('subscriptions')
+        .select('id, email, status, verified_at, verification_code_expires_at')
+        .eq('id', subscriptionId)
+        .maybeSingle();
+      if (isAwaitingCompletion(awaiting)) {
+        const sent = await requestSignupCompletion(awaiting);
+        return completionRequiredResponse(res, awaiting, sent);
+      }
+    }
+
     // Find subscription by ID (preferred) or email and verification code
     let query = supabase
       .from('subscriptions')
@@ -1824,31 +1983,53 @@ app.post('/api/subscription/verify', async (req, res) => {
       }
     }
 
-    let updatedSubscription;
-    let subscriberNumber;
-    try {
-      ({ updatedSubscription, subscriberNumber } =
-        await finalizeSubscriptionVerification(subscription));
-    } catch (finalizeErr) {
-      const code = finalizeErr.statusCode || 500;
-      return res.status(code).json({
-        success: false,
-        error: finalizeErr.message || 'Failed to verify subscription',
-      });
-    }
-
-    res.json({
-      success: true,
-      subscription: sanitizeSubscriptionForClient(updatedSubscription),
-      subscriberNumber: subscriberNumber,
-      message: 'Email verified successfully',
-    });
+    const sent = await requestSignupCompletion(subscription);
+    return completionRequiredResponse(res, subscription, sent);
   } catch (error) {
     console.error('Error verifying subscription:', error);
     res.status(500).json({
       success: false,
       error: error.message,
     });
+  }
+});
+
+// The link in the second email: opens the account.
+app.get('/api/subscription/complete', async (req, res) => {
+  const page = (status, title, text) =>
+    res
+      .status(status)
+      .set('Cache-Control', 'no-store')
+      .type('html')
+      .send(completionPageHtml(title, text));
+  try {
+    const token = readCompletionToken(req.query?.token);
+    if (!token) {
+      return page(400, 'הקישור לא תקין', 'אפשר לפתוח את הקישור שוב מתוך המייל שקיבלת.');
+    }
+    const { data: subscription, error } = await supabase
+      .from('subscriptions')
+      .select('*')
+      .eq('id', token.subscriptionId)
+      .maybeSingle();
+    if (error) throw new Error(error.message);
+    if (!subscription) {
+      return page(404, 'החשבון לא נמצא', 'אפשר להירשם מחדש באתר או באפליקציה.');
+    }
+    if (subscription.status === 'verified' || subscription.status === 'active') {
+      return page(200, 'ההרשמה כבר הושלמה', 'אפשר להתחבר עם המייל והסיסמה שבחרת.');
+    }
+    if (!isAwaitingCompletion(subscription)) {
+      return page(400, 'הקישור לא תקין', 'אפשר לפנות אלינו במייל info@pi2701.co.il.');
+    }
+    if (token.expired) {
+      return page(410, 'תוקף הקישור הסתיים', 'בהתחברות עם המייל והסיסמה יישלח אלייך קישור חדש.');
+    }
+    await finalizeSubscriptionVerification(subscription);
+    return page(200, 'ההרשמה הושלמה', 'החשבון פתוח. אפשר להתחבר עם המייל והסיסמה שבחרת.');
+  } catch (error) {
+    console.error('Error completing subscription:', error?.message || error);
+    return page(500, 'משהו השתבש', 'אפשר לנסות לפתוח את הקישור שוב בעוד דקה.');
   }
 });
 
@@ -1908,7 +2089,7 @@ app.post('/api/subscription/set-password', async (req, res) => {
 
     const { data: subscription, error } = await supabase
       .from('subscriptions')
-      .select('id, email, status, subscription_type, password_hash')
+      .select('id, email, status, subscription_type, password_hash, verified_at')
       .eq('id', subscriptionId)
       .single();
 
@@ -1919,7 +2100,8 @@ app.post('/api/subscription/set-password', async (req, res) => {
       });
     }
     const canSetPassword =
-      subscription.status === 'pending_verification' ||
+      (subscription.status === 'pending_verification' &&
+        !isAwaitingCompletion(subscription)) ||
       ((subscription.status === 'verified' ||
         subscription.status === 'active') &&
         !subscription.password_hash);
@@ -2005,6 +2187,21 @@ app.post('/api/auth/login', async (req, res) => {
     }
 
     if (!subscription) {
+      const { data: awaiting } = await supabase
+        .from('subscriptions')
+        .select('*')
+        .ilike('email', emailNorm)
+        .eq('status', 'pending_verification')
+        .limit(1)
+        .maybeSingle();
+      if (
+        isAwaitingCompletion(awaiting) &&
+        awaiting.password_hash &&
+        verifyPassword(password, awaiting.password_hash)
+      ) {
+        const sent = await requestSignupCompletion(awaiting);
+        return completionRequiredResponse(res, awaiting, sent);
+      }
       return res.status(401).json({
         success: false,
         error: 'מייל או סיסמה שגויים',
@@ -2166,6 +2363,12 @@ app.post('/api/subscription/resend-code', async (req, res) => {
         success: false, 
         error: 'Subscription not found. Please make sure you completed the form submission.' 
       });
+    }
+
+    if (isAwaitingCompletion(subscription)) {
+      const sent = await requestSignupCompletion(subscription);
+      if (!sent) return completionRequiredResponse(res, subscription, false);
+      return res.json({ success: true, message: COMPLETION_MESSAGE_HE });
     }
 
     let subscriptionRow = subscription;
@@ -2493,6 +2696,11 @@ app.post('/api/users/register-regular', async (req, res) => {
     if (existing) {
       // Explicit registration (password provided) — email must be unique.
       if (password.length >= MIN_PASSWORD_LENGTH) {
+        return registrationEmailTakenResponse(res);
+      }
+
+      // A business sign-up that waits for its completion link can't get in this way.
+      if (isAwaitingCompletion(existing)) {
         return registrationEmailTakenResponse(res);
       }
 
