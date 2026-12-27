@@ -2067,16 +2067,16 @@ app.get('/api/subscription/complete', async (req, res) => {
       return page(404, 'החשבון לא נמצא', 'אפשר להירשם מחדש באתר או באפליקציה.');
     }
     if (subscription.status === 'verified' || subscription.status === 'active') {
-      return page(200, 'ההרשמה כבר הושלמה', 'חזרו לאפליקציה, החשבון כבר פתוח.');
+      return page(200, 'ההרשמה כבר הושלמה', 'אפשר לחזור לאפליקציה או לאתר. החשבון כבר פתוח.');
     }
     if (!isAwaitingCompletion(subscription)) {
       return page(400, 'הקישור לא תקין', 'אפשר לפנות אלינו במייל info@pi2701.co.il.');
     }
     if (token.expired) {
-      return page(410, 'תוקף הקישור הסתיים', 'באפליקציה אפשר לבקש שנשלח שוב את המייל.');
+      return page(410, 'תוקף הקישור הסתיים', 'במסך ההמתנה אפשר לבקש שנשלח שוב את המייל.');
     }
     await finalizeSubscriptionVerification(subscription);
-    return page(200, 'החשבון נפתח', 'חזרו לאפליקציה כדי להמשיך.');
+    return page(200, 'החשבון נפתח', 'אפשר לחזור לאפליקציה או לאתר ולהמשיך.');
   } catch (error) {
     console.error('Error completing subscription:', error?.message || error);
     return page(500, 'משהו השתבש', 'אפשר לנסות לפתוח את הקישור שוב בעוד דקה.');
