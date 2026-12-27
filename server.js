@@ -10,6 +10,12 @@ const { registerSupportTidioRoutes, tidioPublicKey } = require('./supportTidio')
 const muxVideo = require('./muxVideo');
 const { createAccountSafety } = require('./accountSafety');
 const { hasOffensiveText, CONTENT_BLOCKED_MESSAGE } = require('./contentFilter');
+const {
+  GUEST_REVIEWER_NAME,
+  DUPLICATE_GUEST_REVIEW_MESSAGE,
+  checkGuestReview,
+  isDuplicateGuestReview,
+} = require('./guestReviews');
 const { demoStarRating } = require('./utils/demoStarRating');
 const chatPush = require('./chatPush');
 const twilioVirtualNumbers = require('./twilioVirtualNumbers');
@@ -7697,20 +7703,33 @@ app.post('/api/reviews', async (req, res) => {
     const numRating = hasStarRating ? parsedRating : null;
     const rawReviewerSubId = reviewer_subscription_id && String(reviewer_subscription_id).trim() ? String(reviewer_subscription_id).trim() : null;
     const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-    const reviewerSubId = rawReviewerSubId && uuidRegex.test(rawReviewerSubId) ? rawReviewerSubId : null;
+    let reviewerSubId = rawReviewerSubId && uuidRegex.test(rawReviewerSubId) ? rawReviewerSubId : null;
 
     let finalReviewerName = reviewer_name && String(reviewer_name).trim() ? String(reviewer_name).trim() : null;
     let finalReviewerImageUrl = reviewer_image_url && String(reviewer_image_url).trim() ? String(reviewer_image_url).trim() : null;
 
     if (reviewerSubId) {
-      const { data: sub } = await supabase
+      const { data: sub, error: subError } = await supabase
         .from('subscriptions')
         .select('name, contact_person_name, subscription_type, business_name, broker_office_name, profile_picture_url, company_logo_url')
         .eq('id', reviewerSubId)
         .maybeSingle();
+      // An id that belongs to no account must not skip the guest limits.
+      if (!sub && !subError) reviewerSubId = null;
       const { name, imageUrl } = getSubscriptionDisplayNameAndImage(sub);
       if (name) finalReviewerName = name;
       if (imageUrl) finalReviewerImageUrl = imageUrl;
+    }
+
+    let guestColumns = null;
+    if (!reviewerSubId) {
+      const guest = await checkGuestReview(supabase, req, targetId);
+      if (guest.error) {
+        return res.status(guest.status).json({ success: false, error: guest.error });
+      }
+      guestColumns = guest.columns;
+      finalReviewerName = GUEST_REVIEWER_NAME;
+      finalReviewerImageUrl = null;
     }
 
     const insertPayload = {
@@ -7720,6 +7739,7 @@ app.post('/api/reviews', async (req, res) => {
       comment: commentStr || null,
       reviewer_name: finalReviewerName,
       reviewer_image_url: finalReviewerImageUrl,
+      ...guestColumns,
     };
     if (listingIdForReview) {
       insertPayload.listing_id = listingIdForReview;
@@ -7749,6 +7769,9 @@ app.post('/api/reviews', async (req, res) => {
     }
 
     if (error) {
+      if (isDuplicateGuestReview(error)) {
+        return res.status(409).json({ success: false, error: DUPLICATE_GUEST_REVIEW_MESSAGE });
+      }
       console.error('POST /api/reviews error:', error);
       return res.status(500).json({ success: false, error: error.message });
     }
