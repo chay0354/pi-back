@@ -1196,13 +1196,20 @@ async function finalizeSubscriptionVerification(subscription) {
 // the account stays 'pending_verification' with verified_at set, and a second
 // email carries a link. Only opening that link lets the account in.
 // The link is a plain confirmation for now; a payment page may replace it later.
+// Until SIGNUP_COMPLETION_FOR_ALL=1 only an app that asks for the step (completionStep)
+// gets it, so sign-ups from the website and from older apps keep opening right away.
 // ---------------------------------------------------------------------------
 const COMPLETION_LINK_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const COMPLETION_RESEND_WAIT_MS = 60 * 1000;
-const COMPLETION_MESSAGE_HE = 'נשלח אלייך מייל להשלמת התהליך';
+const COMPLETION_HOLD_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const COMPLETION_MESSAGE_HE = 'נשלח אליכם מייל להמשך התהליך';
 const PUBLIC_API_URL = (
   process.env.PUBLIC_API_URL || 'https://pi-back.vercel.app'
 ).replace(/\/+$/, '');
+
+function wantsCompletionStep(req) {
+  return process.env.SIGNUP_COMPLETION_FOR_ALL === '1' || req.body?.completionStep === true;
+}
 
 function isAwaitingCompletion(subscription) {
   return Boolean(
@@ -1212,24 +1219,28 @@ function isAwaitingCompletion(subscription) {
   );
 }
 
-function completionSignature(subscriptionId, exp) {
+// Two kinds of token, signed with different keys so one can't be used as the other:
+// 'completion' is the emailed link, 'hold' stays on the phone that signed up and lets
+// it find out that the link was opened and enter the account.
+function completionSignature(kind, subscriptionId, exp) {
   const key = crypto
     .createHash('sha256')
-    .update(`signup-completion:${process.env.REGULAR_EMAIL_CODE_SECRET || supabaseKey || ''}`)
+    .update(`signup-${kind}:${process.env.REGULAR_EMAIL_CODE_SECRET || supabaseKey || ''}`)
     .digest();
   return crypto.createHmac('sha256', key).update(`${subscriptionId}|${exp}`).digest('hex');
 }
 
-function createCompletionToken(subscriptionId) {
-  const exp = Date.now() + COMPLETION_LINK_TTL_MS;
-  return `${subscriptionId}.${exp}.${completionSignature(subscriptionId, exp)}`;
+function createCompletionToken(kind, subscriptionId) {
+  const exp =
+    Date.now() + (kind === 'hold' ? COMPLETION_HOLD_TTL_MS : COMPLETION_LINK_TTL_MS);
+  return `${subscriptionId}.${exp}.${completionSignature(kind, subscriptionId, exp)}`;
 }
 
 /** Returns {subscriptionId, expired}, or null when the token is not ours. */
-function readCompletionToken(token) {
+function readCompletionToken(kind, token) {
   const [subscriptionId, exp, signature] = String(token || '').split('.');
   if (!subscriptionId || !/^\d+$/.test(exp || '') || !signature) return null;
-  const expected = Buffer.from(completionSignature(subscriptionId, exp));
+  const expected = Buffer.from(completionSignature(kind, subscriptionId, exp));
   const given = Buffer.from(signature);
   if (given.length !== expected.length || !crypto.timingSafeEqual(given, expected)) {
     return null;
@@ -1238,7 +1249,7 @@ function readCompletionToken(token) {
 }
 
 async function sendCompletionEmail(email, subscriptionId) {
-  const link = `${PUBLIC_API_URL}/api/subscription/complete?token=${createCompletionToken(subscriptionId)}`;
+  const link = `${PUBLIC_API_URL}/api/subscription/complete?token=${createCompletionToken('completion', subscriptionId)}`;
   if (!resend) {
     console.log(`\n📧 === COMPLETION EMAIL ===\nTo: ${email}\nLink: ${link}\n==========================\n`);
     return true;
@@ -1247,16 +1258,16 @@ async function sendCompletionEmail(email, subscriptionId) {
     const { error } = await resend.emails.send({
       from: process.env.EMAIL_FROM || 'onboarding@resend.dev',
       to: email,
-      subject: 'השלמת ההרשמה ל-PI',
+      subject: 'להמשך ההרשמה ל-PI',
       html: `
         <div dir="rtl" style="font-family: Arial, sans-serif; text-align: right;">
           <h2>שלום,</h2>
-          <p>המייל שלך אומת. כדי להשלים את ההרשמה ולהיכנס לחשבון, יש ללחוץ על הכפתור:</p>
+          <p>המייל שלכם אומת. כדי להמשיך בתהליך ולפתוח את החשבון, לחצו על הכפתור:</p>
           <p style="text-align: center; margin: 28px 0;">
-            <a href="${link}" style="background-color: #F7C63A; color: #1e1d27; padding: 14px 32px; border-radius: 999px; font-size: 18px; font-weight: bold; text-decoration: none; display: inline-block;">אישור והשלמת ההרשמה</a>
+            <a href="${link}" style="background-color: #F7C63A; color: #1e1d27; padding: 14px 32px; border-radius: 999px; font-size: 18px; font-weight: bold; text-decoration: none; display: inline-block;">אישור ופתיחת החשבון</a>
           </p>
           <p>הקישור תקף ל-7 ימים.</p>
-          <p>אם לא נרשמת ל-PI, אפשר להתעלם מהמייל.</p>
+          <p>אם לא נרשמתם ל-PI, אפשר להתעלם מהמייל.</p>
           <p>בברכה,<br>צוות PI</p>
         </div>
       `,
@@ -1304,16 +1315,25 @@ async function requestSignupCompletion(subscription) {
   return sent;
 }
 
-/** Not a success reply on purpose: apps already installed show the text and stay out. */
-function completionRequiredResponse(res, subscription, sent) {
+/**
+ * Not a success reply on purpose: apps already installed show the text and stay out.
+ * proven: the caller showed the emailed code or the password, so it may hold the token.
+ */
+function completionRequiredResponse(res, subscription, sent, proven = false) {
   return res.status(403).json({
     success: false,
     code: 'COMPLETION_REQUIRED',
     subscriptionId: subscription.id,
     emailSent: sent,
+    ...(proven
+      ? {
+          holdToken: createCompletionToken('hold', subscription.id),
+          email: subscription.email,
+        }
+      : {}),
     error: sent
       ? COMPLETION_MESSAGE_HE
-      : 'לא הצלחנו לשלוח את המייל להשלמת התהליך. אפשר לנסות שוב בעוד דקה.',
+      : 'לא הצלחנו לשלוח את המייל להמשך התהליך. אפשר לנסות שוב בעוד דקה.',
   });
 }
 
@@ -1865,12 +1885,17 @@ app.post('/api/subscription/verify', async (req, res) => {
     if (subscriptionId) {
       const { data: awaiting } = await supabase
         .from('subscriptions')
-        .select('id, email, status, verified_at, verification_code_expires_at')
+        .select('id, email, status, verified_at, verification_code_expires_at, password_hash')
         .eq('id', subscriptionId)
         .maybeSingle();
       if (isAwaitingCompletion(awaiting)) {
         const sent = await requestSignupCompletion(awaiting);
-        return completionRequiredResponse(res, awaiting, sent);
+        const proven = Boolean(
+          passwordRaw &&
+            awaiting.password_hash &&
+            verifyPassword(String(passwordRaw), awaiting.password_hash),
+        );
+        return completionRequiredResponse(res, awaiting, sent, proven);
       }
     }
 
@@ -1983,8 +2008,33 @@ app.post('/api/subscription/verify', async (req, res) => {
       }
     }
 
-    const sent = await requestSignupCompletion(subscription);
-    return completionRequiredResponse(res, subscription, sent);
+    if (
+      wantsCompletionStep(req) &&
+      isB2BSubscriptionType(subscription.subscription_type)
+    ) {
+      const sent = await requestSignupCompletion(subscription);
+      return completionRequiredResponse(res, subscription, sent, true);
+    }
+
+    let updatedSubscription;
+    let subscriberNumber;
+    try {
+      ({ updatedSubscription, subscriberNumber } =
+        await finalizeSubscriptionVerification(subscription));
+    } catch (finalizeErr) {
+      const code = finalizeErr.statusCode || 500;
+      return res.status(code).json({
+        success: false,
+        error: finalizeErr.message || 'Failed to verify subscription',
+      });
+    }
+
+    res.json({
+      success: true,
+      subscription: sanitizeSubscriptionForClient(updatedSubscription),
+      subscriberNumber: subscriberNumber,
+      message: 'Email verified successfully',
+    });
   } catch (error) {
     console.error('Error verifying subscription:', error);
     res.status(500).json({
@@ -2003,7 +2053,7 @@ app.get('/api/subscription/complete', async (req, res) => {
       .type('html')
       .send(completionPageHtml(title, text));
   try {
-    const token = readCompletionToken(req.query?.token);
+    const token = readCompletionToken('completion', req.query?.token);
     if (!token) {
       return page(400, 'הקישור לא תקין', 'אפשר לפתוח את הקישור שוב מתוך המייל שקיבלת.');
     }
@@ -2017,19 +2067,57 @@ app.get('/api/subscription/complete', async (req, res) => {
       return page(404, 'החשבון לא נמצא', 'אפשר להירשם מחדש באתר או באפליקציה.');
     }
     if (subscription.status === 'verified' || subscription.status === 'active') {
-      return page(200, 'ההרשמה כבר הושלמה', 'אפשר להתחבר עם המייל והסיסמה שבחרת.');
+      return page(200, 'ההרשמה כבר הושלמה', 'חזרו לאפליקציה, החשבון כבר פתוח.');
     }
     if (!isAwaitingCompletion(subscription)) {
       return page(400, 'הקישור לא תקין', 'אפשר לפנות אלינו במייל info@pi2701.co.il.');
     }
     if (token.expired) {
-      return page(410, 'תוקף הקישור הסתיים', 'בהתחברות עם המייל והסיסמה יישלח אלייך קישור חדש.');
+      return page(410, 'תוקף הקישור הסתיים', 'באפליקציה אפשר לבקש שנשלח שוב את המייל.');
     }
     await finalizeSubscriptionVerification(subscription);
-    return page(200, 'ההרשמה הושלמה', 'החשבון פתוח. אפשר להתחבר עם המייל והסיסמה שבחרת.');
+    return page(200, 'החשבון נפתח', 'חזרו לאפליקציה כדי להמשיך.');
   } catch (error) {
     console.error('Error completing subscription:', error?.message || error);
     return page(500, 'משהו השתבש', 'אפשר לנסות לפתוח את הקישור שוב בעוד דקה.');
+  }
+});
+
+// The waiting screen asks here whether the emailed link was opened.
+app.post('/api/subscription/completion-status', async (req, res) => {
+  try {
+    const token = readCompletionToken('hold', req.body?.holdToken);
+    if (!token || token.expired) {
+      return res.status(400).json({
+        success: false,
+        code: 'HOLD_ENDED',
+        error: 'יש להתחבר עם המייל והסיסמה.',
+      });
+    }
+    const { data: subscription, error } = await supabase
+      .from('subscriptions')
+      .select('*')
+      .eq('id', token.subscriptionId)
+      .maybeSingle();
+    if (error) throw new Error(error.message);
+    if (subscription?.status === 'verified' || subscription?.status === 'active') {
+      return res.json({
+        success: true,
+        completed: true,
+        subscription: sanitizeSubscriptionForClient(subscription),
+      });
+    }
+    if (isAwaitingCompletion(subscription)) {
+      return res.json({ success: true, completed: false });
+    }
+    return res.status(404).json({
+      success: false,
+      code: 'HOLD_ENDED',
+      error: 'החשבון לא נמצא. אפשר להירשם מחדש.',
+    });
+  } catch (error) {
+    console.error('Error in completion-status:', error?.message || error);
+    return res.status(500).json({ success: false, error: 'משהו השתבש. נסו שוב.' });
   }
 });
 
@@ -2200,7 +2288,7 @@ app.post('/api/auth/login', async (req, res) => {
         verifyPassword(password, awaiting.password_hash)
       ) {
         const sent = await requestSignupCompletion(awaiting);
-        return completionRequiredResponse(res, awaiting, sent);
+        return completionRequiredResponse(res, awaiting, sent, true);
       }
       return res.status(401).json({
         success: false,
