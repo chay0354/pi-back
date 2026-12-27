@@ -10,6 +10,7 @@ const { registerSupportTidioRoutes, tidioPublicKey } = require('./supportTidio')
 const muxVideo = require('./muxVideo');
 const { createAccountSafety } = require('./accountSafety');
 const { hasOffensiveText, CONTENT_BLOCKED_MESSAGE } = require('./contentFilter');
+const { demoStarRating } = require('./utils/demoStarRating');
 const chatPush = require('./chatPush');
 const twilioVirtualNumbers = require('./twilioVirtualNumbers');
 const {
@@ -4019,7 +4020,7 @@ app.get('/api/subscription/:id', async (req, res) => {
     }
     res.json({
       success: true,
-      subscription
+      subscription: { ...subscription, demo_star_rating: demoStarRating(subscription) }
     });
 
   } catch (error) {
@@ -9327,7 +9328,8 @@ app.get('/api/professionals/directory', async (req, res) => {
         activity_regions: activityRegions,
         types,
         listing_count: listingCountBySub[row.id] || 0,
-        average_rating: ratingBySub[row.id] != null ? Number(ratingBySub[row.id]) : 1,
+        average_rating:
+          demoStarRating(row) ?? (ratingBySub[row.id] != null ? Number(ratingBySub[row.id]) : 1),
         updated_at: row.updated_at || null,
       };
     });
