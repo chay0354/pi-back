@@ -1211,6 +1211,21 @@ function wantsCompletionStep(req) {
   return process.env.SIGNUP_COMPLETION_FOR_ALL === '1' || req.body?.completionStep === true;
 }
 
+/**
+ * Addresses (SIGNUP_SKIP_EMAIL_CHECK, comma separated) that may sign up without proving
+ * the email: any code is accepted and there is no second email. Sign-up only: login and
+ * password reset don't look at this list.
+ */
+function skipsSignupEmailCheck(email) {
+  const emailNorm = String(email || '').trim().toLowerCase();
+  return (
+    emailNorm !== '' &&
+    String(process.env.SIGNUP_SKIP_EMAIL_CHECK || '')
+      .split(',')
+      .some((entry) => entry.trim().toLowerCase() === emailNorm)
+  );
+}
+
 function isAwaitingCompletion(subscription) {
   return Boolean(
     subscription &&
@@ -1882,13 +1897,15 @@ app.post('/api/subscription/verify', async (req, res) => {
     }
 
     // The code was already accepted and the second email is on its way.
+    let skipEmailCheck = false;
     if (subscriptionId) {
       const { data: awaiting } = await supabase
         .from('subscriptions')
         .select('id, email, status, verified_at, verification_code_expires_at, password_hash')
         .eq('id', subscriptionId)
         .maybeSingle();
-      if (isAwaitingCompletion(awaiting)) {
+      skipEmailCheck = skipsSignupEmailCheck(awaiting?.email);
+      if (isAwaitingCompletion(awaiting) && !skipEmailCheck) {
         const sent = await requestSignupCompletion(awaiting);
         const proven = Boolean(
           passwordRaw &&
@@ -1910,9 +1927,8 @@ app.post('/api/subscription/verify', async (req, res) => {
       query = query.eq('email', email);
     }
     
-    query = query
-      .eq('verification_code', verificationCode)
-      .eq('status', 'pending_verification');
+    query = query.eq('status', 'pending_verification');
+    if (!skipEmailCheck) query = query.eq('verification_code', verificationCode);
     
     const { data: subscription, error } = await query.maybeSingle();
 
@@ -1946,7 +1962,9 @@ app.post('/api/subscription/verify', async (req, res) => {
     }
 
     // Check if code is expired
-    if (!subscription.verification_code_expires_at) {
+    if (skipEmailCheck) {
+      console.log('[subscription/verify] email check skipped for', subscription.id);
+    } else if (!subscription.verification_code_expires_at) {
       console.warn('No expiration date found for subscription:', subscription.id);
       // If no expiration date, allow verification (for backward compatibility)
     } else {
@@ -2010,6 +2028,7 @@ app.post('/api/subscription/verify', async (req, res) => {
 
     if (
       wantsCompletionStep(req) &&
+      !skipEmailCheck &&
       isB2BSubscriptionType(subscription.subscription_type)
     ) {
       const sent = await requestSignupCompletion(subscription);
@@ -2721,7 +2740,7 @@ app.post('/api/users/register-regular/send-code', async (req, res) => {
 
     const code = crypto.randomInt(100000, 1000000).toString();
     const sent = await sendRegularSignupCodeEmail(emailNorm, code);
-    if (!sent) {
+    if (!sent && !skipsSignupEmailCheck(emailNorm)) {
       return res.status(502).json({
         success: false,
         error: 'לא הצלחנו לשלוח את קוד האימות למייל. נסה שוב בעוד רגע.',
@@ -2854,7 +2873,10 @@ app.post('/api/users/register-regular', async (req, res) => {
     const emailCode = body.email_code ?? body.emailCode;
     const emailCodeToken = body.email_code_token ?? body.emailCodeToken;
     const requireEmailCode = process.env.REQUIRE_REGULAR_EMAIL_CODE === 'true';
-    if (emailCode != null || emailCodeToken != null || requireEmailCode) {
+    if (
+      !skipsSignupEmailCheck(emailNorm) &&
+      (emailCode != null || emailCodeToken != null || requireEmailCode)
+    ) {
       const codeError = checkRegularEmailCode(emailNorm, emailCode, emailCodeToken);
       if (codeError) {
         return res.status(400).json({success: false, error: codeError, code: 'EMAIL_CODE_INVALID'});
