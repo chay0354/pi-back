@@ -9299,6 +9299,16 @@ app.get('/api/professionals/directory', async (req, res) => {
         (row.business_name && String(row.business_name).trim()) ||
         (row.contact_person_name && String(row.contact_person_name).trim()) ||
         'בעל מקצוע';
+      // The person behind the account (שם הסוכן / בעל המקצוע), shown next to the
+      // סוג tag. Null when it would only repeat display_name.
+      const normName = v => String(v || '').replace(/\s+/g, ' ').trim();
+      const personName =
+        (isBroker
+          ? [row.name, row.contact_person_name]
+          : [row.contact_person_name, row.name]
+        )
+          .map(normName)
+          .find(n => n && !n.includes('@') && n.toLowerCase() !== normName(displayName).toLowerCase()) || null;
       // Pros: סוג = types, tags = התמחויות.
       // Brokers: סוג = תיווך, plus their own תחומי התמחות and אזורי פעילות as
       // two separate chip rows — brokers who never filled the first show only
@@ -9314,6 +9324,7 @@ app.get('/api/professionals/directory', async (req, res) => {
         email: row.email || null,
         subscription_type: isBroker ? 'broker' : 'professional',
         display_name: displayName,
+        person_name: personName,
         profile_image_url: avatarUrl,
         directory_cover_url: asPublicImageUrl(row.directory_cover_url),
         directory_video_crop: normalizeDirectoryVideoCrop(row.directory_video_crop),
