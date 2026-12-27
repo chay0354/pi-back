@@ -7906,6 +7906,27 @@ function pinActiveBoostsFirst(rows, nowMs = Date.now()) {
   return boosted.concat(rest);
 }
 
+const FRESH_LISTING_WINDOW_MS = 24 * 60 * 60 * 1000;
+const FRESH_LISTING_MAX = 5;
+
+/**
+ * A new post opens at the head of the flow, newest first. Only the newest
+ * FRESH_LISTING_MAX uploads of the last 24 hours are moved, so on a busy day
+ * the ranking still decides the rest. Run before pinActiveBoostsFirst: an
+ * active boost stays above new posts.
+ */
+function pinFreshListingsFirst(rows, nowMs = Date.now()) {
+  if (!Array.isArray(rows) || rows.length < 2) return rows;
+  const createdMs = (row) => new Date(row?.created_at || 0).getTime() || 0;
+  const fresh = rows
+    .filter((row) => createdMs(row) > nowMs - FRESH_LISTING_WINDOW_MS)
+    .sort((a, b) => createdMs(b) - createdMs(a))
+    .slice(0, FRESH_LISTING_MAX);
+  if (fresh.length === 0) return rows;
+  const pinned = new Set(fresh);
+  return fresh.concat(rows.filter((row) => !pinned.has(row)));
+}
+
 // Threshold for considering an item "engaged with" via passive signals.
 const FEED_ENGAGEMENT_THRESHOLDS = {
   minViewCount: 8,    // listing view counts are tracked via /listings/:id/view
@@ -8493,8 +8514,9 @@ app.get('/api/listings', async (req, res) => {
       }
     }
 
-    // הקפצה wins over both created_at and the preference sort: an active boost is the head of the flow.
+    // הקפצה wins over new posts, created_at and the preference sort: an active boost is the head of the flow.
     if (!isOwnerView && !favoritesOnly && adsRows && adsRows.length > 1) {
+      adsRows = pinFreshListingsFirst(adsRows);
       adsRows = pinActiveBoostsFirst(adsRows);
     }
 
