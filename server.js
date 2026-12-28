@@ -2086,7 +2086,7 @@ app.get('/api/subscription/complete', async (req, res) => {
       return page(200, 'ההרשמה כבר הושלמה', 'אפשר לחזור לאפליקציה או לאתר. החשבון כבר פתוח.');
     }
     if (!isAwaitingCompletion(subscription)) {
-      return page(400, 'הקישור לא תקין', 'אפשר לפנות אלינו במייל info@pi2701.co.il.');
+      return page(400, 'הקישור לא תקין', 'אפשר לפנות אלינו במייל info@pi2701.com.');
     }
     if (token.expired) {
       return page(410, 'תוקף הקישור הסתיים', 'במסך ההמתנה אפשר לבקש שנשלח שוב את המייל.');
