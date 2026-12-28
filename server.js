@@ -9,6 +9,7 @@ const { registerPropertyAlertRoutes, notifyNewPropertyChat, findMatchingAdIds } 
 const { registerSupportTidioRoutes, tidioPublicKey } = require('./supportTidio');
 const muxVideo = require('./muxVideo');
 const { createAccountSafety } = require('./accountSafety');
+const { createAccountLock } = require('./accountLock');
 const { signupPlanFor, formatMonthlyPrice } = require('./signupPlans');
 const { hasOffensiveText, CONTENT_BLOCKED_MESSAGE } = require('./contentFilter');
 const {
@@ -136,7 +137,9 @@ async function applyPromoCodeToSubscription(subscriptionId, codeRaw) {
 
   const { data: subscription, error: subErr } = await supabase
     .from('subscriptions')
-    .select('id, promo_code, max_published_listings, status, access_expires_at')
+    .select(
+      'id, promo_code, max_published_listings, status, access_expires_at, subscription_type',
+    )
     .eq('id', subscriptionId)
     .maybeSingle();
 
@@ -165,12 +168,27 @@ async function applyPromoCodeToSubscription(subscriptionId, codeRaw) {
     throw err;
   }
 
-  // Coupons extend the subscription period (base 3 months) by 3/6/12 months.
+  // A free-months coupon opens the account for that time only and then locks it, so
+  // it is for a business that is signing up. Ids are public: on an open account it
+  // would let anyone set a lock on someone else.
+  const freeMonths = Number(promo.free_months) || 0;
+  if (
+    freeMonths &&
+    (subscription.status !== 'pending_verification' ||
+      !isB2BSubscriptionType(subscription.subscription_type))
+  ) {
+    const err = new Error('הקופון מיועד לפתיחת חשבון עסקי חדש');
+    err.statusCode = 400;
+    throw err;
+  }
+
+  // Other coupons extend the subscription period (base 3 months) by 3/6/12 months.
   // The 65-listing monthly quota stays untouched.
-  const bonusMonths = promoBonusMonths(promo);
+  const bonusMonths = freeMonths ? 0 : promoBonusMonths(promo);
   const updates = {
     promo_code: normalizePromoCode(promo.code),
     promo_bonus_months: bonusMonths,
+    ...(freeMonths ? { free_months: freeMonths } : null),
   };
   // Verified accounts already have an expiry — extend it now. Pending
   // registrations get the bonus folded in at verification time.
@@ -209,7 +227,8 @@ async function applyPromoCodeToSubscription(subscriptionId, codeRaw) {
     subscription: updated,
     promoCode: normalizePromoCode(promo.code),
     bonusMonths,
-    totalMonths: BASE_ACCESS_MONTHS + bonusMonths,
+    freeMonths: freeMonths || null,
+    totalMonths: freeMonths || BASE_ACCESS_MONTHS + bonusMonths,
     accessExpiresAt: updated.access_expires_at || null,
     maxPublishedListings:
       Number(updated.max_published_listings) || DEFAULT_MONTHLY_LISTING_QUOTA,
@@ -368,6 +387,9 @@ function sanitizeSubscriptionForClient(subscription) {
   const {
     password_hash: _ph,
     verification_code: _vc,
+    free_months: _fm,
+    payment_due_at: _pd,
+    payment_request_sent_at: _pr,
     ...safe
   } = subscription;
   return safe;
@@ -1100,7 +1122,9 @@ function allowSkipEmailVerificationTest() {
 async function finalizeSubscriptionVerification(subscription) {
   const { data: fresh, error: freshErr } = await supabase
     .from('subscriptions')
-    .select('id, subscription_type, password_hash, promo_bonus_months, access_expires_at')
+    .select(
+      'id, subscription_type, password_hash, promo_bonus_months, free_months, access_expires_at',
+    )
     .eq('id', subscription.id)
     .single();
   if (freshErr || !fresh) {
@@ -1147,10 +1171,12 @@ async function finalizeSubscriptionVerification(subscription) {
   console.log('Generated subscriber number:', subscriberNumber);
 
   // Access window: base 3 months from verification + any coupon bonus
-  // (3/6/12 months) redeemed during registration.
+  // (3/6/12 months) redeemed during registration. A free-months coupon sets the
+  // whole window, and the account locks when it ends.
   const verifiedAt = new Date();
+  const freeMonths = Number(fresh.free_months) || 0;
   const totalAccessMonths =
-    BASE_ACCESS_MONTHS + (Number(fresh.promo_bonus_months) || 0);
+    freeMonths || BASE_ACCESS_MONTHS + (Number(fresh.promo_bonus_months) || 0);
 
   const { data: updatedSubscription, error: updateError } = await supabase
     .from('subscriptions')
@@ -1161,6 +1187,9 @@ async function finalizeSubscriptionVerification(subscription) {
       access_expires_at:
         fresh.access_expires_at ||
         addMonths(verifiedAt, totalAccessMonths).toISOString(),
+      ...(freeMonths
+        ? { payment_due_at: addMonths(verifiedAt, freeMonths).toISOString() }
+        : null),
     })
     .eq('id', subscription.id)
     .select()
@@ -1274,10 +1303,51 @@ function readCompletionToken(kind, token) {
 // This email will carry the payment link, so it comes from finance and not from EMAIL_FROM.
 const COMPLETION_EMAIL_FROM = process.env.COMPLETION_EMAIL_FROM || 'PI <finance@pi2701.com>';
 
+/** Sends an email from finance, or from the regular address when that is refused. */
+async function sendFinanceEmail(message) {
+  if (!resend) {
+    console.log(`\n📧 === FINANCE EMAIL ===\nTo: ${message.to}\nSubject: ${message.subject}\n`);
+    return true;
+  }
+  try {
+    let { error } = await resend.emails.send({ from: COMPLETION_EMAIL_FROM, ...message });
+    if (error) {
+      // Resend refuses a sender whose domain isn't verified. The person is stuck
+      // without this email, so send it from the regular address.
+      console.error('❌ Email refused from the finance sender:', error.message || error);
+      ({ error } = await resend.emails.send({
+        from: process.env.EMAIL_FROM || 'onboarding@resend.dev',
+        ...message,
+      }));
+    }
+    if (error) {
+      console.error('❌ Error sending finance email:', error.message || error);
+      return false;
+    }
+    return true;
+  } catch (error) {
+    console.error('❌ Error sending finance email:', error?.message || error);
+    return false;
+  }
+}
+
+const accountLock = createAccountLock({ supabase, sendFinanceEmail });
+accountLock.registerRoutes(app);
+
 /** What the payment will be for. Nothing is charged yet, and the email says so. */
 function completionPlanHtml(subscription) {
   const plan = signupPlanFor(subscription);
   if (!plan) return '';
+  const freeMonths = Number(subscription.free_months) || 0;
+  if (freeMonths) {
+    return `
+          <div style="background-color: #f6f4ee; border-radius: 12px; padding: 14px 18px; margin: 20px 0;">
+            <p style="margin: 0 0 6px;"><strong>המנוי:</strong> ${plan.name}</p>
+            <p style="margin: 0 0 6px;"><strong>${freeMonths} החודשים הראשונים:</strong> חינם, בלי כרטיס אשראי</p>
+            <p style="margin: 0 0 6px;"><strong>אחר כך:</strong> ${formatMonthlyPrice(plan)}</p>
+            <p style="margin: 0; color: #666666; font-size: 13px;">בסוף התקופה החינמית לא יתבצע חיוב. החשבון יינעל עד לתשלום.</p>
+          </div>`;
+  }
   return `
           <div style="background-color: #f6f4ee; border-radius: 12px; padding: 14px 18px; margin: 20px 0;">
             <p style="margin: 0 0 6px;"><strong>התשלום עבור:</strong> ${plan.name}</p>
@@ -1293,42 +1363,22 @@ async function sendCompletionEmail(subscription) {
     console.log(`\n📧 === COMPLETION EMAIL ===\nTo: ${email}\nLink: ${link}\n==========================\n`);
     return true;
   }
-  try {
-    const message = {
-      to: email,
-      subject: 'להמשך ההרשמה ל-PI',
-      html: `
-        <div dir="rtl" style="font-family: Arial, sans-serif; text-align: right;">
-          <h2>שלום,</h2>
-          <p>המייל שלכם אומת. כדי להמשיך בתהליך ולפתוח את החשבון, לחצו על הכפתור.</p>${completionPlanHtml(subscription)}
-          <p style="text-align: center; margin: 28px 0;">
-            <a href="${link}" style="background-color: #F7C63A; color: #1e1d27; padding: 14px 32px; border-radius: 999px; font-size: 18px; font-weight: bold; text-decoration: none; display: inline-block;">אישור ופתיחת החשבון</a>
-          </p>
-          <p>הקישור תקף ל-7 ימים.</p>
-          <p>אם לא נרשמתם ל-PI, אפשר להתעלם מהמייל.</p>
-          <p>בברכה,<br>צוות PI</p>
-        </div>
-      `,
-    };
-    let { error } = await resend.emails.send({ from: COMPLETION_EMAIL_FROM, ...message });
-    if (error) {
-      // Resend refuses a sender whose domain isn't verified. Without this email the
-      // person can't leave the waiting screen, so send it from the regular address.
-      console.error('❌ Completion email refused from its own sender:', error.message || error);
-      ({ error } = await resend.emails.send({
-        from: process.env.EMAIL_FROM || 'onboarding@resend.dev',
-        ...message,
-      }));
-    }
-    if (error) {
-      console.error('❌ Error sending completion email:', error.message || error);
-      return false;
-    }
-    return true;
-  } catch (error) {
-    console.error('❌ Error sending completion email:', error?.message || error);
-    return false;
-  }
+  return sendFinanceEmail({
+    to: email,
+    subject: 'להמשך ההרשמה ל-PI',
+    html: `
+      <div dir="rtl" style="font-family: Arial, sans-serif; text-align: right;">
+        <h2>שלום,</h2>
+        <p>המייל שלכם אומת. כדי להמשיך בתהליך ולפתוח את החשבון, לחצו על הכפתור.</p>${completionPlanHtml(subscription)}
+        <p style="text-align: center; margin: 28px 0;">
+          <a href="${link}" style="background-color: #F7C63A; color: #1e1d27; padding: 14px 32px; border-radius: 999px; font-size: 18px; font-weight: bold; text-decoration: none; display: inline-block;">אישור ופתיחת החשבון</a>
+        </p>
+        <p>הקישור תקף ל-7 ימים.</p>
+        <p>אם לא נרשמתם ל-PI, אפשר להתעלם מהמייל.</p>
+        <p>בברכה,<br>צוות PI</p>
+      </div>
+    `,
+  });
 }
 
 /**
@@ -1926,7 +1976,7 @@ app.post('/api/subscription/verify', async (req, res) => {
         .from('subscriptions')
         .select(
           'id, email, status, verified_at, verification_code_expires_at, password_hash, ' +
-            'subscription_type, company_plan, marketer_plan, parent_subscription_id',
+            'subscription_type, company_plan, marketer_plan, parent_subscription_id, free_months',
         )
         .eq('id', subscriptionId)
         .maybeSingle();
@@ -2184,11 +2234,14 @@ app.post('/api/subscription/apply-promo-code', async (req, res) => {
       promoCode: result.promoCode,
       bonusMonths: result.bonusMonths,
       totalMonths: result.totalMonths,
+      freeMonths: result.freeMonths,
       baseMonths: BASE_ACCESS_MONTHS,
       accessExpiresAt: result.accessExpiresAt,
       maxPublishedListings: result.maxPublishedListings,
       defaultQuota: DEFAULT_MONTHLY_LISTING_QUOTA,
-      message: 'קוד הקופון הופעל בהצלחה',
+      message: result.freeMonths
+        ? `${result.freeMonths} חודשים חינם, בלי כרטיס אשראי. אחר כך החשבון יינעל עד לתשלום.`
+        : 'קוד הקופון הופעל בהצלחה',
     });
   } catch (err) {
     const status = err.statusCode || 500;
@@ -9107,6 +9160,9 @@ app.post('/api/stories', async (req, res) => {
       return res.status(422).json({ success: false, error: CONTENT_BLOCKED_MESSAGE });
     }
 
+    const lockError = await accountLock.lockErrorFor(sid);
+    if (lockError) return res.status(402).json(lockError);
+
     const eligibility = await assertStoryPublisherEligible(sid);
     if (!eligibility.ok) {
       return res.status(eligibility.status).json({
@@ -13026,6 +13082,9 @@ app.post('/api/listings', async (req, res) => {
       return res.status(422).json({ success: false, error: CONTENT_BLOCKED_MESSAGE });
     }
 
+    const lockError = await accountLock.lockErrorFor(adRecord.subscription_id);
+    if (lockError) return res.status(402).json(lockError);
+
     const quotaError = await getCompanyListingQuotaError(adRecord);
     if (quotaError) {
       return res.status(409).json({success: false, error: quotaError});
@@ -13139,6 +13198,9 @@ app.put('/api/listings/:id', async (req, res) => {
       )
       .eq('id', id)
       .maybeSingle();
+    const lockError = await accountLock.lockErrorFor(existingAd?.subscription_id);
+    if (lockError) return res.status(402).json(lockError);
+
     const { data: ad, error: updateError } = await supabase
       .from('ads')
       .update(adRecord)
@@ -13692,6 +13754,8 @@ app.post('/api/listings/:id/boost', async (req, res) => {
     if (!listingOwnedBySubscriptionIds(existingAd, subscriptionIds)) {
       return res.status(403).json({ success: false, error: 'אין הרשאה להקפיץ מודעה זו' });
     }
+    const lockError = await accountLock.lockErrorFor(existingAd.subscription_id);
+    if (lockError) return res.status(402).json(lockError);
     if (String(existingAd.status || '') !== 'published') {
       return res.status(400).json({ success: false, error: 'אפשר להקפיץ רק מודעה שפורסמה' });
     }
