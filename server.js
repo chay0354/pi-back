@@ -2057,7 +2057,7 @@ app.post('/api/subscription/verify', async (req, res) => {
 
     res.json({
       success: true,
-      subscription: sanitizeSubscriptionForClient(updatedSubscription),
+      subscription: signedInSubscriptionForClient(updatedSubscription),
       subscriberNumber: subscriberNumber,
       message: 'Email verified successfully',
     });
@@ -2130,7 +2130,7 @@ app.post('/api/subscription/completion-status', async (req, res) => {
       return res.json({
         success: true,
         completed: true,
-        subscription: sanitizeSubscriptionForClient(subscription),
+        subscription: signedInSubscriptionForClient(subscription),
       });
     }
     if (isAwaitingCompletion(subscription)) {
@@ -2346,7 +2346,7 @@ app.post('/api/auth/login', async (req, res) => {
 
     res.json({
       success: true,
-      subscription: sanitizeSubscriptionForClient(subscription),
+      subscription: signedInSubscriptionForClient(subscription),
     });
   } catch (err) {
     console.error('Error in auth/login:', err);
@@ -2433,7 +2433,7 @@ app.post('/api/subscription/verify-skip-test', async (req, res) => {
 
     res.json({
       success: true,
-      subscription: sanitizeSubscriptionForClient(updatedSubscription),
+      subscription: signedInSubscriptionForClient(updatedSubscription),
       subscriberNumber,
       message: 'Verification skipped (test mode)',
     });
@@ -2957,28 +2957,68 @@ const AGENCY_UUID_RE =
 const AGENCY_MEMBER_SELECT =
   'id, email, name, business_name, contact_person_name, broker_office_name, subscription_type, ' +
   'profile_picture_url, company_logo_url, subscriber_number, marketer_plan, ' +
-  'marketer_seat_limit, parent_subscription_id, created_at';
+  'marketer_seat_limit, parent_subscription_id, status, created_at';
 
-/** Manager row by subscription id or email. Only team plans may run an agency. */
-async function findMarketingManager({subscriptionId, email}) {
-  const id = subscriptionId != null ? String(subscriptionId).trim() : '';
-  const mail = normalizeSubscriptionEmail(email);
-  let query = supabase.from('subscriptions').select(AGENCY_MEMBER_SELECT);
-  if (id && AGENCY_UUID_RE.test(id)) {
-    query = query.eq('id', id);
-  } else if (isValidSubscriptionEmail(mail)) {
-    query = query.ilike('email', mail);
-  } else {
-    return null;
+// Managing an agency (codes, team list) needs proof of sign-in: ids and e-mails are public.
+// The token is part of the signed-in manager's subscription object. Its signature covers
+// the password hash, so changing the password ends it.
+const AGENCY_TOKEN_TTL_MS = 180 * 24 * 60 * 60 * 1000;
+
+function agencyTokenSignature(subscriptionId, exp, passwordHash) {
+  const key = crypto
+    .createHash('sha256')
+    .update(`agency-manager:${process.env.REGULAR_EMAIL_CODE_SECRET || supabaseKey || ''}`)
+    .digest();
+  return crypto
+    .createHmac('sha256', key)
+    .update(`${subscriptionId}|${exp}|${passwordHash}`)
+    .digest('hex');
+}
+
+/** Reply for the account's own sign-in only, never for public profile reads. */
+function signedInSubscriptionForClient(row) {
+  const safe = sanitizeSubscriptionForClient(row);
+  if (!row?.password_hash || !managerCanRunAgency(row)) return safe;
+  const exp = Date.now() + AGENCY_TOKEN_TTL_MS;
+  return {
+    ...safe,
+    agency_token: `${row.id}.${exp}.${agencyTokenSignature(row.id, exp, row.password_hash)}`,
+  };
+}
+
+/** The signed-in manager's row, or null after answering the request. */
+async function requireAgencyManager(req, res) {
+  const token = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '');
+  const [id, exp, signature] = token.split('.');
+  if (AGENCY_UUID_RE.test(id || '') && /^\d+$/.test(exp || '') && signature && Number(exp) > Date.now()) {
+    const {data, error} = await supabase
+      .from('subscriptions')
+      .select(`${AGENCY_MEMBER_SELECT}, password_hash`)
+      .eq('id', id)
+      .maybeSingle();
+    if (error) throw error;
+    if (data?.password_hash) {
+      const expected = Buffer.from(agencyTokenSignature(data.id, exp, data.password_hash));
+      const given = Buffer.from(signature);
+      if (given.length === expected.length && crypto.timingSafeEqual(given, expected)) {
+        if (managerCanRunAgency(data)) return data;
+        res.status(403).json({success: false, error: 'אין הרשאה לנהל סוכנות'});
+        return null;
+      }
+    }
   }
-  const {data, error} = await query.limit(1).maybeSingle();
-  if (error) throw error;
-  return data || null;
+  res.status(401).json({
+    success: false,
+    code: 'SIGN_IN_AGAIN',
+    error: 'כדי לנהל את הסוכנות יש להתנתק ולהתחבר מחדש',
+  });
+  return null;
 }
 
 function managerCanRunAgency(row) {
   if (!row) return false;
   if (String(row.subscription_type || '') !== 'project_marketer') return false;
+  if (row.status !== 'verified' && row.status !== 'active') return false;
   return Number(row.marketer_seat_limit) > 0;
 }
 
@@ -2999,16 +3039,11 @@ async function countAgencyMembers(managerId) {
   return count || 0;
 }
 
-// GET /api/agency/join-code?manager_subscription_id=...  (or manager_email)
+// GET /api/agency/join-code — the signed-in manager's active code.
 app.get('/api/agency/join-code', async (req, res) => {
   try {
-    const manager = await findMarketingManager({
-      subscriptionId: req.query.manager_subscription_id,
-      email: req.query.manager_email,
-    });
-    if (!managerCanRunAgency(manager)) {
-      return res.status(403).json({success: false, error: 'אין הרשאה לנהל סוכנות'});
-    }
+    const manager = await requireAgencyManager(req, res);
+    if (!manager) return;
     const {data, error} = await supabase
       .from('agency_join_codes')
       .select('code, created_at, expires_at, is_active')
@@ -3033,13 +3068,8 @@ app.get('/api/agency/join-code', async (req, res) => {
 // POST /api/agency/join-code — issue a fresh code (deactivates previous ones).
 app.post('/api/agency/join-code', async (req, res) => {
   try {
-    const manager = await findMarketingManager({
-      subscriptionId: req.body?.manager_subscription_id,
-      email: req.body?.manager_email,
-    });
-    if (!managerCanRunAgency(manager)) {
-      return res.status(403).json({success: false, error: 'אין הרשאה לנהל סוכנות'});
-    }
+    const manager = await requireAgencyManager(req, res);
+    if (!manager) return;
     await supabase
       .from('agency_join_codes')
       .update({is_active: false})
@@ -3077,13 +3107,8 @@ app.post('/api/agency/join-code', async (req, res) => {
 // POST /api/agency/replacement-code — issue a single-use 24-hour code for one member.
 app.post('/api/agency/replacement-code', async (req, res) => {
   try {
-    const manager = await findMarketingManager({
-      subscriptionId: req.body?.manager_subscription_id,
-      email: req.body?.manager_email,
-    });
-    if (!managerCanRunAgency(manager)) {
-      return res.status(403).json({success: false, error: 'אין הרשאה לנהל סוכנות'});
-    }
+    const manager = await requireAgencyManager(req, res);
+    if (!manager) return;
 
     const targetId = String(req.body?.target_subscription_id || '').trim();
     if (!AGENCY_UUID_RE.test(targetId)) {
@@ -3179,12 +3204,21 @@ app.post('/api/agency/join', async (req, res) => {
     // atomically moves legacy email-keyed chat rows to the new login.
     const {data: replacementCode, error: replacementLookupErr} = await supabase
       .from('agency_marketer_replacement_codes')
-      .select('id')
+      .select('id, manager_subscription_id')
       .eq('code', code)
       .limit(1)
       .maybeSingle();
     if (replacementLookupErr) throw replacementLookupErr;
     if (replacementCode) {
+      const {data: replacingManager, error: replacingManagerErr} = await supabase
+        .from('subscriptions')
+        .select(AGENCY_MEMBER_SELECT)
+        .eq('id', replacementCode.manager_subscription_id)
+        .maybeSingle();
+      if (replacingManagerErr) throw replacingManagerErr;
+      if (!managerCanRunAgency(replacingManager)) {
+        return res.status(403).json({success: false, error: 'הסוכנות אינה פעילה'});
+      }
       const {data: redeemed, error: redeemErr} = await supabase.rpc(
         'redeem_agency_marketer_replacement',
         {
@@ -3334,16 +3368,11 @@ app.post('/api/agency/join', async (req, res) => {
   }
 });
 
-// GET /api/agency/members?manager_subscription_id=...  (or manager_email)
+// GET /api/agency/members — the signed-in manager's team.
 app.get('/api/agency/members', async (req, res) => {
   try {
-    const manager = await findMarketingManager({
-      subscriptionId: req.query.manager_subscription_id,
-      email: req.query.manager_email,
-    });
-    if (!managerCanRunAgency(manager)) {
-      return res.status(403).json({success: false, error: 'אין הרשאה לנהל סוכנות'});
-    }
+    const manager = await requireAgencyManager(req, res);
+    if (!manager) return;
     const {data, error} = await supabase
       .from('subscriptions')
       .select(AGENCY_MEMBER_SELECT)
