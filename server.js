@@ -9,6 +9,7 @@ const { registerPropertyAlertRoutes, notifyNewPropertyChat, findMatchingAdIds } 
 const { registerSupportTidioRoutes, tidioPublicKey } = require('./supportTidio');
 const muxVideo = require('./muxVideo');
 const { createAccountSafety } = require('./accountSafety');
+const { signupPlanFor, formatMonthlyPrice } = require('./signupPlans');
 const { hasOffensiveText, CONTENT_BLOCKED_MESSAGE } = require('./contentFilter');
 const {
   GUEST_REVIEWER_NAME,
@@ -1273,8 +1274,21 @@ function readCompletionToken(kind, token) {
 // This email will carry the payment link, so it comes from finance and not from EMAIL_FROM.
 const COMPLETION_EMAIL_FROM = process.env.COMPLETION_EMAIL_FROM || 'PI <finance@pi2701.com>';
 
-async function sendCompletionEmail(email, subscriptionId) {
-  const link = `${PUBLIC_API_URL}/api/subscription/complete?token=${createCompletionToken('completion', subscriptionId)}`;
+/** What the payment will be for. Nothing is charged yet, and the email says so. */
+function completionPlanHtml(subscription) {
+  const plan = signupPlanFor(subscription);
+  if (!plan) return '';
+  return `
+          <div style="background-color: #f6f4ee; border-radius: 12px; padding: 14px 18px; margin: 20px 0;">
+            <p style="margin: 0 0 6px;"><strong>התשלום עבור:</strong> ${plan.name}</p>
+            <p style="margin: 0 0 6px;"><strong>מחיר:</strong> ${formatMonthlyPrice(plan)}</p>
+            <p style="margin: 0; color: #666666; font-size: 13px;">בשלב זה לא מתבצע חיוב.</p>
+          </div>`;
+}
+
+async function sendCompletionEmail(subscription) {
+  const { email } = subscription;
+  const link = `${PUBLIC_API_URL}/api/subscription/complete?token=${createCompletionToken('completion', subscription.id)}`;
   if (!resend) {
     console.log(`\n📧 === COMPLETION EMAIL ===\nTo: ${email}\nLink: ${link}\n==========================\n`);
     return true;
@@ -1286,7 +1300,7 @@ async function sendCompletionEmail(email, subscriptionId) {
       html: `
         <div dir="rtl" style="font-family: Arial, sans-serif; text-align: right;">
           <h2>שלום,</h2>
-          <p>המייל שלכם אומת. כדי להמשיך בתהליך ולפתוח את החשבון, לחצו על הכפתור:</p>
+          <p>המייל שלכם אומת. כדי להמשיך בתהליך ולפתוח את החשבון, לחצו על הכפתור.</p>${completionPlanHtml(subscription)}
           <p style="text-align: center; margin: 28px 0;">
             <a href="${link}" style="background-color: #F7C63A; color: #1e1d27; padding: 14px 32px; border-radius: 999px; font-size: 18px; font-weight: bold; text-decoration: none; display: inline-block;">אישור ופתיחת החשבון</a>
           </p>
@@ -1331,7 +1345,7 @@ async function requestSignupCompletion(subscription) {
     const lastSent = new Date(/(Z|[+-]\d{2}:?\d{2})$/.test(raw) ? raw : `${raw}Z`).getTime();
     if (Date.now() - lastSent < COMPLETION_RESEND_WAIT_MS) return true;
   }
-  const sent = await sendCompletionEmail(subscription.email, subscription.id);
+  const sent = await sendCompletionEmail(subscription);
   const { error } = await supabase
     .from('subscriptions')
     .update({
@@ -1910,7 +1924,10 @@ app.post('/api/subscription/verify', async (req, res) => {
     if (subscriptionId) {
       const { data: awaiting } = await supabase
         .from('subscriptions')
-        .select('id, email, status, verified_at, verification_code_expires_at, password_hash')
+        .select(
+          'id, email, status, verified_at, verification_code_expires_at, password_hash, ' +
+            'subscription_type, company_plan, marketer_plan, parent_subscription_id',
+        )
         .eq('id', subscriptionId)
         .maybeSingle();
       skipEmailCheck = skipsSignupEmailCheck(awaiting?.email);
