@@ -12,7 +12,7 @@ const {revokeAppleSignIn} = require('./appleRevoke');
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const DELETE_CODE_TTL_MS = 15 * 60 * 1000;
 const MAX_ATTEMPTS = 5;
-const MODERATION_EMAIL_FALLBACK = 'info@pi2701.co.il';
+const MODERATION_EMAIL_FALLBACK = 'info@pi2701.com';
 
 const escapeHtml = value =>
   String(value ?? '').replace(
