@@ -1270,6 +1270,9 @@ function readCompletionToken(kind, token) {
   return { subscriptionId, expired: Number(exp) < Date.now() };
 }
 
+// This email will carry the payment link, so it comes from finance and not from EMAIL_FROM.
+const COMPLETION_EMAIL_FROM = process.env.COMPLETION_EMAIL_FROM || 'PI <finance@pi2701.com>';
+
 async function sendCompletionEmail(email, subscriptionId) {
   const link = `${PUBLIC_API_URL}/api/subscription/complete?token=${createCompletionToken('completion', subscriptionId)}`;
   if (!resend) {
@@ -1277,8 +1280,7 @@ async function sendCompletionEmail(email, subscriptionId) {
     return true;
   }
   try {
-    const { error } = await resend.emails.send({
-      from: process.env.EMAIL_FROM || 'onboarding@resend.dev',
+    const message = {
       to: email,
       subject: 'להמשך ההרשמה ל-PI',
       html: `
@@ -1293,7 +1295,17 @@ async function sendCompletionEmail(email, subscriptionId) {
           <p>בברכה,<br>צוות PI</p>
         </div>
       `,
-    });
+    };
+    let { error } = await resend.emails.send({ from: COMPLETION_EMAIL_FROM, ...message });
+    if (error) {
+      // Resend refuses a sender whose domain isn't verified. Without this email the
+      // person can't leave the waiting screen, so send it from the regular address.
+      console.error('❌ Completion email refused from its own sender:', error.message || error);
+      ({ error } = await resend.emails.send({
+        from: process.env.EMAIL_FROM || 'onboarding@resend.dev',
+        ...message,
+      }));
+    }
     if (error) {
       console.error('❌ Error sending completion email:', error.message || error);
       return false;
