@@ -1420,27 +1420,15 @@ function normalizeDirectoryVideoCrop(value) {
   }
   if (!crop || typeof crop !== 'object' || Array.isArray(crop)) return null;
   const aspect = Number(crop.aspect);
-  let frameWidth = Number(crop.frameWidth);
-  let frameHeight = Number(crop.frameHeight);
-  let frameLeft = Number(crop.frameLeft);
-  let frameTop = Number(crop.frameTop);
+  const frameWidth = Number(crop.frameWidth);
+  const frameHeight = Number(crop.frameHeight);
+  const frameLeft = Number(crop.frameLeft);
+  const frameTop = Number(crop.frameTop);
   if (![aspect, frameWidth, frameHeight, frameLeft, frameTop].every(Number.isFinite)) {
     return null;
   }
+  // Kept as framed, also when zoomed out: the card shows what the editor showed.
   if (aspect <= 0 || frameWidth <= 0 || frameHeight <= 0) return null;
-
-  // Zoomed-out editor frames store width/height < 1 so the media floats inside
-  // the card. Old clients then show a tiny photo on re-edit / directory. Expand
-  // to cover-fill around the same focal point so the crop still fills the frame.
-  if (frameWidth < 1 || frameHeight < 1) {
-    const centerX = frameLeft + frameWidth / 2;
-    const centerY = frameTop + frameHeight / 2;
-    const scale = Math.max(1 / frameWidth, 1 / frameHeight);
-    frameWidth *= scale;
-    frameHeight *= scale;
-    frameLeft = centerX - frameWidth / 2;
-    frameTop = centerY - frameHeight / 2;
-  }
 
   return {aspect, frameWidth, frameHeight, frameLeft, frameTop};
 }
@@ -1452,8 +1440,9 @@ const PROFILE_CROP_EDITOR_BG = {r: 0x1e, g: 0x1d, b: 0x27};
  * Auto-orient and strip crop-editor letterboxing so a re-opened profile photo
  * still fills the circle / horizontal frame (no tiny floating image).
  * Falls back to the original bytes if sharp is unavailable or trim is unsafe.
+ * keepFrame skips the strip: a horizontal cover is stored exactly as framed.
  */
-async function prepareProfileImageUpload(file) {
+async function prepareProfileImageUpload(file, {keepFrame = false} = {}) {
   const originalBuffer = file?.buffer;
   const originalType = file?.mimetype || 'image/jpeg';
   if (!originalBuffer || !Buffer.isBuffer(originalBuffer) || originalBuffer.length < 32) {
@@ -1496,6 +1485,7 @@ async function prepareProfileImageUpload(file) {
       );
       // Accept only a real letterbox strip — ignore tiny noise and near-empty trims.
       if (
+        !keepFrame &&
         removedRatio >= 0.03 &&
         removedRatio <= 0.75 &&
         trimmed.info.width >= 32 &&
@@ -13880,7 +13870,9 @@ app.post('/api/upload-profile-pic', upload.single('profilePicture'), async (req,
     if (!supabaseKey || supabaseKey.includes('YOUR_SERVICE_ROLE_KEY_HERE')) {
       return res.status(503).json({ success: false, error: 'Server upload not configured.' });
     }
-    const prepared = await prepareProfileImageUpload(req.file);
+    const prepared = await prepareProfileImageUpload(req.file, {
+      keepFrame: req.query.keepFrame === '1',
+    });
     // Supabase storage keys must be ASCII-safe (no Hebrew/special chars)
     const rawExt = prepared.ext
       || ((req.file.originalname || '').includes('.')
