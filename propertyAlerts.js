@@ -6,6 +6,7 @@
  */
 const fs = require('fs');
 const path = require('path');
+const {sendSystemEmail} = require('./systemMail');
 
 const GOLD = '#FFC40A';
 const BG = '#14131B';
@@ -420,14 +421,12 @@ async function sendPropertyAlertSample(resend, to, ad) {
       description: 'זוהי דוגמה למייל עדכון על נכס חדש.',
     },
   );
-  const from = process.env.EMAIL_FROM || 'onboarding@resend.dev';
   if (!resend) {
     const error = new Error('RESEND_API_KEY חסר בשרת');
     error.status = 503;
     throw error;
   }
-  const result = await resend.emails.send({
-    from: `Pi 2701 <${from}>`,
+  const result = await sendSystemEmail(resend, {
     to,
     subject,
     html,

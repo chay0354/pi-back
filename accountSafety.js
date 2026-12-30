@@ -8,6 +8,7 @@
 const crypto = require('crypto');
 const {deleteAccount} = require('./accountDeletion');
 const {revokeAppleSignIn} = require('./appleRevoke');
+const {sendSystemEmail} = require('./systemMail');
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const DELETE_CODE_TTL_MS = 15 * 60 * 1000;
@@ -82,16 +83,18 @@ function createAccountSafety({supabase, resend, codeSecret, verifyPassword, veri
     else attempts.set(id, {count: 1, until: Date.now() + DELETE_CODE_TTL_MS});
   }
 
-  async function sendMail({to, subject, html, replyTo}) {
+  async function sendMail({to, subject, html, replyTo, internal = false}) {
     if (!resend) return false;
     try {
-      const result = await resend.emails.send({
-        from: process.env.EMAIL_FROM || 'onboarding@resend.dev',
-        to,
-        subject,
-        html,
-        ...(replyTo ? {replyTo} : {}),
-      });
+      const message = {to, subject, html, ...(replyTo ? {replyTo} : {})};
+      // Reports go to info@ itself, so they keep the regular sender: from info@ to
+      // info@ would look like a message the mailbox sent to itself.
+      const result = internal
+        ? await resend.emails.send({
+            from: process.env.EMAIL_FROM || 'onboarding@resend.dev',
+            ...message,
+          })
+        : await sendSystemEmail(resend, message);
       if (result?.error) throw new Error(result.error.message || 'rejected');
       return true;
     } catch (err) {
@@ -107,6 +110,7 @@ function createAccountSafety({supabase, resend, codeSecret, verifyPassword, veri
       .map(([label, value]) => `<p><b>${escapeHtml(label)}:</b> ${escapeHtml(value)}</p>`)
       .join('');
     return sendMail({
+      internal: true,
       to: process.env.MODERATION_EMAIL || MODERATION_EMAIL_FALLBACK,
       subject,
       html: `<div dir="rtl" style="font-family: Arial, sans-serif; text-align: right;">${body}</div>`,

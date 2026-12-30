@@ -5,6 +5,7 @@ const { createClient } = require('@supabase/supabase-js');
 const multer = require('multer');
 const { Pool } = require('pg');
 const { Resend } = require('resend');
+const { sendSystemEmail } = require('./systemMail');
 const { registerPropertyAlertRoutes, notifyNewPropertyChat, findMatchingAdIds } = require('./propertyAlerts');
 const { registerSupportTidioRoutes, tidioPublicKey } = require('./supportTidio');
 const muxVideo = require('./muxVideo');
@@ -584,8 +585,7 @@ const sendVerificationEmail = async (email, verificationCode, subscriptionType) 
   // Try Resend first (if configured)
   if (resend) {
     try {
-      await resend.emails.send({
-        from: process.env.EMAIL_FROM || 'onboarding@resend.dev', // Use Resend test domain if not configured
+      await sendSystemEmail(resend, {
         to: email,
         subject: `קוד אימות - חשבון ${typeName}`,
         html: `
@@ -641,8 +641,7 @@ const sendPasswordRecoveryEmail = async (email, passwordPlain, subscriptionType)
   `;
   if (resend) {
     try {
-      await resend.emails.send({
-        from: process.env.EMAIL_FROM || 'onboarding@resend.dev',
+      await sendSystemEmail(resend, {
         to: email,
         subject: 'הסיסמה שלך – PI',
         html,
@@ -2766,8 +2765,7 @@ function checkRegularEmailCode(email, code, token) {
 const sendRegularSignupCodeEmail = async (email, code) => {
   if (resend) {
     try {
-      const result = await resend.emails.send({
-        from: process.env.EMAIL_FROM || 'onboarding@resend.dev',
+      const result = await sendSystemEmail(resend, {
         to: email,
         subject: 'קוד אימות - הרשמה ל-PI',
         html: `
